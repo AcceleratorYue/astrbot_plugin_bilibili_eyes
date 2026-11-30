@@ -209,6 +209,7 @@ class PluginWebApi:
                     "origins": origins,
                     "track_count": transcript.get("track_count", 0),
                     "text_origin": origin,
+                    "local": bool(meta.get("local")),
                     "ocr_status": meta.get("ocr_status", ""),
                     "frames": int(meta.get("frames") or 0),
                     "core_chars": int(meta.get("core_chars") or 0),
@@ -236,6 +237,7 @@ class PluginWebApi:
             "notes": self._dir_stats(notes_dir) if notes_dir else {"count": 0, "bytes": 0},
             "transcripts": self._dir_stats(transcript_dir) if transcript_dir else {"count": 0, "bytes": 0},
             "frames": self._dir_stats(self._data_dir() / "frames"),
+            "local_videos": self._dir_stats(self._data_dir() / "local_videos"),
         }
 
     async def _save_values(self, values: dict) -> dict:
@@ -307,7 +309,7 @@ class PluginWebApi:
                 pass
             return self._ok(
                 status={
-                    "version": "0.15.2",
+                    "version": "1.0.0",
                     "plugin_name": "astrbot_plugin_bilibili_eyes",
                     "data_dir": str(self._data_dir()),
                     "login": {**login, "account": account},
@@ -485,7 +487,7 @@ class PluginWebApi:
             last = videos[0] if videos else None
             return self._ok(
                 overview={
-                    "version": "0.15.2",
+                    "version": "1.0.0",
                     "enabled": self.plugin._bool_opt("enabled"),
                     "video_mode": self.plugin._video_mode(),
                     "last_video": last,

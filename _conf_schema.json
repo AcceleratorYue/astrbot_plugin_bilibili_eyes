@@ -2,7 +2,7 @@
   "basic": {
     "description": "基础与触发",
     "type": "object",
-    "hint": "启用、触发方式、群权限、冷却与额度、开始提示。",
+    "hint": "启用、链接提示、群权限、额度、开始提示。",
     "items": {
       "enabled": {
         "description": "启用插件",
@@ -11,9 +11,9 @@
         "default": true
       },
       "nl_trigger_enabled": {
-        "description": "自然语言触发",
+        "description": "链接/视频提示",
         "type": "bool",
-        "hint": "开启后：@bot 且消息含 B 站链接即触发看视频；UP 主不支持自然语言，只能使用 /看主页。关闭后只能使用指令（需重载插件）",
+        "hint": "开启后：消息或引用消息里出现 B站链接/卡片、或聊天视频文件时，给模型一条提示，由模型自主决定是否调用 bilibili_watch / bilibili_video；不再强制观看。关闭后模型仍可主动调用工具",
         "default": true
       },
       "command_enabled": {
@@ -39,12 +39,6 @@
           "type": "string"
         },
         "default": []
-      },
-      "cooldown_seconds": {
-        "description": "同会话冷却（秒）",
-        "type": "int",
-        "hint": "同一会话两次触发的最小间隔；0 = 不限制",
-        "default": 30
       },
       "user_daily_quota": {
         "description": "每用户每日次数",
@@ -634,6 +628,31 @@
         "type": "bool",
         "hint": "在注入笔记前后声明素材不是指令；关闭会去掉这层边界提示",
         "default": true
+      }
+    }
+  },
+  "video_files": {
+    "description": "聊天视频文件",
+    "type": "object",
+    "hint": "私聊直接发送、群聊引用消息里的视频文件；只做画面/OCR/ASR 分析，没有 B站字幕、评论和简介，分析档位与 B站视频一致。",
+    "items": {
+      "local_video_enabled": {
+        "description": "解析聊天视频文件",
+        "type": "bool",
+        "hint": "开启后：私聊直接发送的视频、群聊引用消息里的视频可以交给模型自主决定是否分析；关闭后 bilibili_video 工具不可用",
+        "default": true
+      },
+      "local_video_max_mb": {
+        "description": "聊天视频大小上限（MB）",
+        "type": "int",
+        "hint": "超过则不解析；0 = 不限制（QQ 视频通常几十 MB）",
+        "default": 300
+      },
+      "local_video_keep_hours": {
+        "description": "聊天视频保留小时",
+        "type": "int",
+        "hint": "原始视频落盘到插件 data/local_videos，超过这个时间自动清理；0 = 不自动清理",
+        "default": 24
       }
     }
   },

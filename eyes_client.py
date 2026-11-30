@@ -32,6 +32,38 @@ class BiliError(Exception):
         super().__init__(f"{reason}: {detail}")
 
 
+_DURATION_RE = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
+_VIDEO_SIZE_RE = re.compile(r"Video:[^\n]*?(\d{2,5})x(\d{2,5})")
+
+
+def parse_ffmpeg_probe(stderr: str) -> tuple[int, int, int]:
+    """解析 `ffmpeg -i` 的 stderr，返回 (时长秒, 宽, 高)。
+
+    imageio-ffmpeg 只带 ffmpeg 不带 ffprobe，所以这里用 `ffmpeg -i`
+    打印的媒体信息探测本地视频；任何字段缺失都返回 0。
+    """
+
+    text = str(stderr or "")
+    duration = 0
+    match = _DURATION_RE.search(text)
+    if match:
+        hours, minutes, seconds = match.groups()
+        duration = int(
+            round(int(hours) * 3600 + int(minutes) * 60 + float(seconds))
+        )
+    width = height = 0
+    size = _VIDEO_SIZE_RE.search(text)
+    if size:
+        width, height = int(size.group(1)), int(size.group(2))
+    return duration, width, height
+
+
+def local_video_key(digest: str) -> str:
+    """由文件内容摘要生成稳定的本地视频伪 BVID，用于缓存/帧目录。"""
+
+    return f"LOCAL_{str(digest or '')[:12].upper()}"
+
+
 BV_RE = re.compile(r"BV[0-9A-Za-z]{10}")
 AV_RE = re.compile(r"av(\d+)", re.IGNORECASE)
 SPACE_RE = re.compile(r"space\.bilibili\.com/(\d+)")
@@ -223,6 +255,9 @@ class Material:
     frame_times: list[float] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     cached_digest: str | None = None
+    # 聊天里直接发送/引用的视频文件；有值时走本地视频管线，
+    # 不访问 B站播放器/字幕/评论接口，只分析画面与声音。
+    local_video: Path | None = None
 
 
 @dataclass
@@ -691,6 +726,49 @@ class BiliClient:
             self._ffmpeg = "ffmpeg"
         return self._ffmpeg
 
+    @staticmethod
+    def _is_http_source(source: object) -> bool:
+        return isinstance(source, str) and source.startswith(("http://", "https://"))
+
+    def _source_usable(self, source: object) -> bool:
+        """支持 B站 http 流和聊天视频落地后的本地文件。"""
+
+        if self._is_http_source(source):
+            return True
+        if not isinstance(source, (str, Path)) or not str(source):
+            return False
+        try:
+            return Path(source).is_file()
+        except OSError:
+            return False
+
+    def _input_header_args(self, source: object, referer: str) -> list[str]:
+        """B站流需要 Referer；本地文件不能带 http 协议参数。"""
+
+        if not self._is_http_source(source):
+            return []
+        headers = (
+            f"Referer: {referer}\r\n"
+            f"User-Agent: {self.http._headers.get('User-Agent', '')}\r\n"
+        )
+        return ["-headers", headers]
+
+    def probe_media(self, path: str | Path) -> tuple[int, int, int]:
+        """探测本地视频时长与分辨率；失败返回 (0, 0, 0)。"""
+
+        if not self._source_usable(path):
+            return 0, 0, 0
+        try:
+            result = subprocess.run(
+                [self._ffmpeg_exe(), "-hide_banner", "-i", str(path)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                timeout=30,
+            )
+        except Exception:
+            return 0, 0, 0
+        return parse_ffmpeg_probe((result.stderr or b"").decode("utf-8", "replace"))
+
     def select_timestamps(
         self,
         duration: int,
@@ -739,11 +817,10 @@ class BiliClient:
         max_mb: float = 3.0,
         referer: str = "https://www.bilibili.com/",
     ) -> list[tuple[Path, float]]:
+        if not self._source_usable(stream_url):
+            return []
         out_dir.mkdir(parents=True, exist_ok=True)
-        headers = (
-            f"Referer: {referer}\r\n"
-            f"User-Agent: {self.http._headers.get('User-Agent', '')}\r\n"
-        )
+        header_args = self._input_header_args(stream_url, referer)
         frames: list[tuple[Path, float]] = []
         for index, seconds in enumerate(timestamps, start=1):
             out = out_dir / f"frame_{index:02d}_{int(seconds)}s.jpg"
@@ -752,8 +829,7 @@ class BiliClient:
                 "-hide_banner",
                 "-loglevel",
                 "error",
-                "-headers",
-                headers,
+                *header_args,
                 "-ss",
                 f"{seconds:.1f}",
                 "-i",
@@ -786,21 +862,15 @@ class BiliClient:
     ):
         """单进程低分辨率采样，供增强模式计算画面变化分。"""
 
-        if not isinstance(stream_url, str) or not stream_url.startswith(
-            ("http://", "https://")
-        ):
+        if not self._source_usable(stream_url):
             return
-        headers = (
-            f"Referer: {referer}\r\n"
-            f"User-Agent: {self.http._headers.get('User-Agent', '')}\r\n"
-        )
+        header_args = self._input_header_args(stream_url, referer)
         cmd = [
             self._ffmpeg_exe(),
             "-hide_banner",
             "-loglevel",
             "error",
-            "-headers",
-            headers,
+            *header_args,
             "-i",
             stream_url,
             "-t",
@@ -853,25 +923,14 @@ class BiliClient:
     ):
         """按 fps 输出裁剪后的字幕区域 RGB 帧，供 OCR 使用。"""
 
-        if not isinstance(stream_url, str) or not stream_url.startswith(
-            ("http://", "https://")
-        ):
+        if not self._source_usable(stream_url):
             return
         key = str(region or "auto").strip().lower()
         if key == "top":
-            crop = f"crop=iw:ih*0.35:0:0"
+            crop = "crop=iw:ih*0.35:0:0"
         else:
             crop = "crop=iw:ih*0.32:0:ih*0.68"
-        headers = (
-            "Referer: "
-            + referer
-            + chr(13)
-            + chr(10)
-            + "User-Agent: "
-            + self.http._headers.get("User-Agent", "")
-            + chr(13)
-            + chr(10)
-        )
+        header_args = self._input_header_args(stream_url, referer)
         limit = min(
             max(1, int(max_seconds or 1200)),
             max(1, int(duration or max_seconds or 1200)),
@@ -881,8 +940,7 @@ class BiliClient:
             "-hide_banner",
             "-loglevel",
             "error",
-            "-headers",
-            headers,
+            *header_args,
             "-i",
             stream_url,
             "-t",
@@ -932,9 +990,7 @@ class BiliClient:
     ) -> bytes:
         """精确抓取某一时刻的字幕区域 RGB 帧，供边界复核/候选帧 OCR。"""
 
-        if not isinstance(stream_url, str) or not stream_url.startswith(
-            ("http://", "https://")
-        ):
+        if not self._source_usable(stream_url):
             return b""
         key = str(region or "auto").strip().lower()
         crop = (
@@ -942,23 +998,13 @@ class BiliClient:
             if key == "top"
             else "crop=iw:ih*0.32:0:ih*0.68"
         )
-        headers = (
-            "Referer: "
-            + referer
-            + chr(13)
-            + chr(10)
-            + "User-Agent: "
-            + self.http._headers.get("User-Agent", "")
-            + chr(13)
-            + chr(10)
-        )
+        header_args = self._input_header_args(stream_url, referer)
         cmd = [
             self._ffmpeg_exe(),
             "-hide_banner",
             "-loglevel",
             "error",
-            "-headers",
-            headers,
+            *header_args,
             "-ss",
             f"{max(0.0, float(seconds)):.3f}",
             "-i",
@@ -1003,23 +1049,16 @@ class BiliClient:
         统一转成 16kHz / 单声道 / 32kbps mp3；没有独立音轨时也可直接传视频流。
         """
 
-        if not isinstance(stream_url, str) or not stream_url.startswith(
-            ("http://", "https://")
-        ):
+        if not self._source_usable(stream_url):
             return False
         output_path = Path(output_path)
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        headers = (
-            f"Referer: {referer}\r\n"
-            f"User-Agent: {self.http._headers.get('User-Agent', '')}\r\n"
-        )
         cmd = [
             self._ffmpeg_exe(),
             "-hide_banner",
             "-loglevel",
             "error",
-            "-headers",
-            headers,
+            *self._input_header_args(stream_url, referer),
         ]
         if int(start_seconds or 0) > 0:
             # 放在 -i 前是快速 seek，适合从远程流按段抽取。

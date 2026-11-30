@@ -12,6 +12,7 @@ import hashlib
 import json
 import re
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -28,9 +29,15 @@ for _module_name in ("eyes_wbi", "eyes_client", "eyes_subagent", "eyes_cache", "
 
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, filter
-from astrbot.api.message_components import Image, Plain
+from astrbot.api.message_components import Image, Plain, Reply
 from astrbot.api.star import Context, Star
 from astrbot.core.message.message_event_result import MessageChain
+
+try:
+    from astrbot.api.message_components import Video
+except ImportError:  # 老版本 AstrBot 没有视频消息组件
+    class Video:  # type: ignore[no-redef]
+        """兼容占位：旧版本不会产生聊天视频组件。"""
 
 import eyes_audio
 import eyes_clean as ec
@@ -47,7 +54,14 @@ import eyes_auth as auth
 
 PLUGIN_NAME = "astrbot_plugin_bilibili_eyes"
 LOG = "[B站之眼]"
-TOOL_NAMES = ("bilibili_watch", "bilibili_up", "bilibili_ask", "bilibili_frame", "bilibili_transcript")
+TOOL_NAMES = (
+    "bilibili_watch",
+    "bilibili_video",
+    "bilibili_up",
+    "bilibili_ask",
+    "bilibili_frame",
+    "bilibili_transcript",
+)
 MAX_CONTEXT_CHARS = 1200
 
 
@@ -62,11 +76,15 @@ OCR_VERSION = "3"
 
 DEFAULT_OPTIONS: dict = {
     "enabled": True,
+    # 保留旧键名以兼容已有配置；语义已改为“收到 B站链接时给模型一条提示”，
+    # 由模型自主决定是否调用 bilibili_watch。
     "nl_trigger_enabled": True,
     "command_enabled": True,
+    "local_video_enabled": True,
+    "local_video_max_mb": 300,
+    "local_video_keep_hours": 24,
     "group_whitelist": [],
     "group_blacklist": [],
-    "cooldown_seconds": 30,
     "user_daily_quota": 20,
     "quota_exempt_admins": True,
     "quota_exempt_users": [],
@@ -193,6 +211,7 @@ CONFIG_GROUP_ORDER = (
     "extreme",
     "audio",
     "content",
+    "video_files",
     "prompts",
     "runtime",
     "waiting",
@@ -205,7 +224,6 @@ CONFIG_GROUP_KEYS: dict[str, tuple[str, ...]] = {
         "command_enabled",
         "group_whitelist",
         "group_blacklist",
-        "cooldown_seconds",
         "user_daily_quota",
         "quota_exempt_admins",
         "quota_exempt_users",
@@ -305,6 +323,11 @@ CONFIG_GROUP_KEYS: dict[str, tuple[str, ...]] = {
         "comment_filter_ads",
         "injection_guard",
     ),
+    "video_files": (
+        "local_video_enabled",
+        "local_video_max_mb",
+        "local_video_keep_hours",
+    ),
     "prompts": (
         "subagent_system_prompt",
         "subagent_output_instructions",
@@ -358,6 +381,10 @@ def _fmt_elapsed(seconds: float) -> str:
     return f"{minutes} 分 {sec} 秒"
 
 
+class LocalVideoError(Exception):
+    """聊天视频无法下载/落盘/探测时抛出，用于给模型一个可读的失败提示。"""
+
+
 def _frame_quality(path: Path) -> float:
     """非近黑优先，其次 Laplacian/边缘方差越高越清晰。"""
 
@@ -375,13 +402,189 @@ def _frame_quality(path: Path) -> float:
         return -1.0
 
 
+def _message_components(event) -> list:
+    try:
+        message = getattr(getattr(event, "message_obj", None), "message", None) or []
+    except Exception:
+        return []
+    return list(message)
+
+
+def _reply_texts(event) -> list[tuple[str, str]]:
+    """收集引用消息里的纯文本，返回 [(text, sender_nickname)]。"""
+
+    results: list[tuple[str, str]] = []
+    for component in _message_components(event):
+        if not isinstance(component, Reply):
+            continue
+        sender = str(getattr(component, "sender_nickname", "") or "")
+        texts: list[str] = []
+        message_str = str(getattr(component, "message_str", "") or "").strip()
+        if message_str:
+            texts.append(message_str)
+        for child in getattr(component, "chain", None) or []:
+            if isinstance(child, Plain):
+                text = str(getattr(child, "text", "") or "").strip()
+                if text and text not in texts:
+                    texts.append(text)
+        if texts:
+            results.append(("\n".join(texts), sender))
+    return results
+
+
+def collect_event_link_refs(event) -> list[dict]:
+    """消息本身 + 引用消息里的 B站视频引用（含小程序卡片转链），去重保序。"""
+
+    refs: list[dict] = []
+    index: dict[str, dict] = {}
+
+    def add(
+        ref: str,
+        page: int | None = None,
+        quoted: bool = False,
+        sender: str = "",
+        via: str = "text",
+    ) -> None:
+        ref = str(ref or "").strip()
+        if not ref:
+            return
+        key = ref.lower()
+        existing = index.get(key)
+        if existing is not None:
+            if existing.get("page") is None and page:
+                existing["page"] = page
+            return
+        item = {
+            "ref": ref,
+            "page": page,
+            "quoted": quoted,
+            "sender": sender,
+            "via": via,
+        }
+        index[key] = item
+        refs.append(item)
+
+    direct_text = str(getattr(event, "message_str", "") or "")
+    for ref in bc.extract_video_refs(direct_text):
+        add(ref, bc.extract_page(direct_text))
+    for text, sender in _reply_texts(event):
+        for ref in bc.extract_video_refs(text):
+            add(ref, bc.extract_page(text), True, sender)
+    card_url = extract_bilibili_card_url(event)
+    if card_url:
+        logger.info(f"{LOG} 从小程序卡片转链：{card_url}")
+        card_refs = bc.extract_video_refs(card_url) or [card_url]
+        for ref in card_refs:
+            add(ref, bc.extract_page(card_url), False, "", "card")
+    return refs
+
+
+def _video_component_name(component) -> str:
+    for attr in ("path", "file", "url"):
+        raw = str(getattr(component, attr, "") or "").strip()
+        if not raw or raw.startswith(("base64://", "data:")):
+            continue
+        clean = raw.split("?", 1)[0].split("#", 1)[0]
+        if "://" in clean:
+            clean = clean.split("://", 1)[1].replace("\\", "/").rstrip("/")
+            clean = clean.rsplit("/", 1)[-1]
+        else:
+            try:
+                clean = Path(clean).name
+            except Exception:
+                clean = ""
+        if clean:
+            try:
+                from urllib.parse import unquote
+
+                return unquote(clean)[:80]
+            except Exception:
+                return clean[:80]
+    return "视频文件"
+
+
+def collect_event_videos(event) -> list[dict]:
+    """收集当前消息和引用消息里的视频组件，按出现顺序编号（从 1 开始）。"""
+
+    videos: list[dict] = []
+
+    def add(component, source: str) -> None:
+        videos.append(
+            {
+                "index": len(videos) + 1,
+                "component": component,
+                "name": _video_component_name(component),
+                "source": source,
+            }
+        )
+
+    components = _message_components(event)
+    for component in components:
+        if isinstance(component, Video):
+            add(component, "direct")
+    for component in components:
+        if not isinstance(component, Reply):
+            continue
+        for child in getattr(component, "chain", None) or []:
+            if isinstance(child, Video):
+                add(child, "quoted")
+    return videos
+
+
+def render_trigger_hint(link_refs: list[dict], videos: list[dict]) -> str:
+    """生成“有链接/视频文件，是否观看由你决定”的提示，不强制触发。"""
+
+    blocks: list[str] = []
+    if link_refs:
+        lines = ["<bilibili_link_hint>", "用户这条消息里出现了 B 站视频链接："]
+        for item in link_refs:
+            ref = str(item.get("ref") or "")
+            page = item.get("page")
+            if page and "p=" not in ref:
+                ref = f"{ref}{'&' if '?' in ref else '?'}p={page}"
+            source = ""
+            if item.get("via") == "card":
+                source = "（来自小程序卡片）"
+            elif item.get("quoted"):
+                sender = str(item.get("sender") or "").strip()
+                source = f"（引用消息{sender + '：' if sender else '：'}）"
+            lines.append(f"- {ref}{source}")
+        lines.extend(
+            [
+                "需要视频内容、或要回答与视频内容有关的问题时，请调用工具 bilibili_watch，"
+                "bvid 参数直接填上面的链接或 BV 号（要指定分P时把 ?p=3 一起带上）。",
+                "不要自己用其它方式直接抓取 B 站页面或短链：站外直连会 404 或触发风控。",
+                "如果用户只是分享链接、并不需要你看内容，可以不调用工具，按普通聊天回应。",
+                "</bilibili_link_hint>",
+            ]
+        )
+        blocks.append("\n".join(lines))
+    if videos:
+        lines = ["<local_video_hint>", "用户在这条消息里发送了视频文件："]
+        for item in videos:
+            source = "直接发送" if item.get("source") == "direct" else "引用消息"
+            lines.append(f"- 第 {item['index']} 个：{item.get('name') or '视频文件'}（{source}）")
+        lines.extend(
+            [
+                "需要看内容时，请调用工具 bilibili_video，index 参数填对应序号（如 \"1\"）。",
+                "这种视频没有 B站字幕、评论和简介，工具会分析画面与声音；"
+                "不要试图自己读取文件路径或猜测文件名。",
+                "只是分享、不需要看内容时可以不调用，按普通聊天回应。",
+                "</local_video_hint>",
+            ]
+        )
+        blocks.append("\n".join(lines))
+    if not blocks:
+        return ""
+    return "\n\n".join(blocks) + "\n"
+
+
 class BilibiliEyesPlugin(Star):
     def __init__(self, context: Context, config=None):
         super().__init__(context)
         self._config = config
         self._active: dict[str, Job] = {}
         self._wait_at: dict[str, float] = {}
-        self._cooldown: dict[str, float] = {}
         self._quota: dict[str, tuple[str, int]] = {}
         self._semaphore = asyncio.Semaphore(self._int_opt("concurrency_limit", 2))
         self._executor = ThreadPoolExecutor(
@@ -395,6 +598,7 @@ class BilibiliEyesPlugin(Star):
         self._session_materials: dict[str, dict] = {}
         self._pending: dict[str, dict] = {}
         self._transcripts = None
+        self._local_store_lock = threading.Lock()
         self._credentials = auth.CredentialManager(self._data_dir())
         self._qr_login = auth.BiliQrLoginService(
             timeout=max(5, self._int_opt("request_timeout", 20))
@@ -402,18 +606,13 @@ class BilibiliEyesPlugin(Star):
         self.plugin_web_api = PluginWebApi(self)
         self._sessdata_warned: set[str] = set()
         self._account_cache: tuple[float, dict] | None = None
-        logger.info(f"{LOG} 插件 v0.15.2 已加载")
+        logger.info(f"{LOG} 插件 v1.0.0 已加载")
 
     async def initialize(self) -> None:
         self._migrate_grouped_config()
         self._init_cache()
+        self._cleanup_local_videos()
         self.plugin_web_api.register()
-        if not self._bool_opt("nl_trigger_enabled"):
-            for name in TOOL_NAMES:
-                try:
-                    self.context.unregister_llm_tool(name)
-                except Exception:
-                    pass
 
     async def terminate(self) -> None:
         try:
@@ -645,17 +844,6 @@ class BilibiliEyesPlugin(Star):
         self._quota[key] = (today, used + 1)
         return True
 
-    def _cooldown_ok(self, event: AstrMessageEvent) -> bool:
-        cooldown = self._int_opt("cooldown_seconds", 30)
-        if cooldown <= 0:
-            return True
-        umo = event.unified_msg_origin
-        now = time.monotonic()
-        if now - self._cooldown.get(umo, 0) < cooldown:
-            return False
-        self._cooldown[umo] = now
-        return True
-
     def _vision(self, event: AstrMessageEvent) -> tuple[str | None, bool]:
         """返回 (provider_id, 是否能看图)。"""
 
@@ -675,6 +863,8 @@ class BilibiliEyesPlugin(Star):
         return provider_id, visual
 
     # -- 触发 ---------------------------------------------------------
+    # 自然语言不再强制观看：链接/视频文件只作为提示注入，由模型自行决定
+    # 是否调用 bilibili_watch / bilibili_video。指令触发仍然直接走插件管线。
 
     def _matched_command_names(self, event) -> set[str]:
         """当前消息匹配到的指令名（含别名），用于核心指令白名单。"""
@@ -744,61 +934,6 @@ class BilibiliEyesPlugin(Star):
         await self._send_wait_notice(event, job)
         if self._bool_opt("wait_notice_stop_event"):
             event.stop_event()
-
-    def _is_own_command_text(self, text: str) -> bool:
-        stripped = (text or "").strip()
-        if not stripped:
-            return False
-        first = re.split(r"\s+", stripped, maxsplit=1)[0].lstrip("/")
-        return first in {"看视频", "看主页", "bwatch", "bup"}
-
-    @filter.event_message_type(filter.EventMessageType.ALL, priority=1000)
-    async def on_message(self, event: AstrMessageEvent):
-        """自然语言触发：只登记待观看任务，真正的观看在 on_llm_request 里做。
-
-        注意：这里绝对不能 event.stop_event()，否则 respond 阶段会被跳过，
-        主模型生成的回复就发不出去（/看主页 没反应的根因）。
-        """
-
-        if not self._bool_opt("enabled"):
-            return
-        if not self._bool_opt("nl_trigger_enabled"):
-            return
-        if not getattr(event, "is_at_or_wake_command", False):
-            return
-        if not self._session_allowed(event):
-            return
-        umo = event.unified_msg_origin
-        if umo in self._active:
-            return
-        existing_pending = self._pending.get(umo)
-        if existing_pending is None and not self._cooldown_ok(event):
-            return
-        text = getattr(event, "message_str", "") or ""
-        if self._is_own_command_text(text):
-            return
-        refs = bc.extract_video_refs(text)
-        page_text = text
-        if not refs:
-            card_url = extract_bilibili_card_url(event)
-            if card_url:
-                refs = bc.extract_video_refs(card_url) or [card_url]
-                page_text = card_url
-                logger.info(f"{LOG} 从小程序卡片转链：{card_url}")
-        if refs:
-            existing = self._pending.get(umo)
-            if existing is None and not self._quota_ok(event):
-                return
-            self._pending[umo] = {
-                "kind": "video",
-                "refs": refs,
-                "ref": refs[0],
-                "page": bc.extract_page(page_text),
-                "ignored": max(0, len(refs) - 1),
-                "message_id": self._event_message_id(event),
-                "created": time.time(),
-            }
-            return
 
     async def _send_ack(self, event, pending: dict) -> None:
         if not self._bool_opt("ack_enabled"):
@@ -889,9 +1024,36 @@ class BilibiliEyesPlugin(Star):
             prompt = (getattr(req, "prompt", None) or "").strip()
             req.prompt = text + ("\n\n" + prompt if prompt else "")
 
+    def _trigger_hint_section(self, event) -> str:
+        """有 B站链接/聊天视频文件时，给模型一条“可自行决定是否观看”的提示。"""
+
+        if not self._bool_opt("enabled") or not self._bool_opt("nl_trigger_enabled"):
+            return ""
+        if not self._session_allowed(event):
+            return ""
+        try:
+            link_refs = collect_event_link_refs(event)
+        except Exception as exc:
+            logger.warning(f"{LOG} 链接提示解析失败：{exc}")
+            link_refs = []
+        videos: list[dict] = []
+        if self._bool_opt("local_video_enabled"):
+            try:
+                videos = collect_event_videos(event)
+            except Exception as exc:
+                logger.warning(f"{LOG} 视频文件识别失败：{exc}")
+                videos = []
+        if not link_refs and not videos:
+            return ""
+        logger.info(
+            f"{LOG} 观看提示：umo={event.unified_msg_origin} "
+            f"links={len(link_refs)} videos={len(videos)}（不强制触发）"
+        )
+        return render_trigger_hint(link_refs, videos)
+
     @filter.on_llm_request(priority=900)
     async def on_llm_request(self, event: AstrMessageEvent, req):
-        """在主模型请求发出前，把「观看笔记」作为临时 extra content 注入。"""
+        """注入观看笔记（指令触发）或链接/视频提示（模型自主决定）。"""
 
         umo = event.unified_msg_origin
         pending = self._pending.get(umo)
@@ -908,6 +1070,9 @@ class BilibiliEyesPlugin(Star):
             else:
                 self._pending.pop(umo, None)
         if not pending:
+            hint = self._trigger_hint_section(event)
+            if hint:
+                self._inject_context_part(req, hint)
             section = self._followup_section(event)
             if section:
                 self._inject_context_part(req, section)
@@ -973,18 +1138,24 @@ class BilibiliEyesPlugin(Star):
     async def cmd_watch(self, event: AstrMessageEvent):
         if not self._bool_opt("enabled") or not self._bool_opt("command_enabled"):
             return
-        text = getattr(event, "message_str", "") or ""
-        refs = bc.extract_video_refs(text)
-        page_text = text
-        if not refs:
-            card_url = extract_bilibili_card_url(event)
-            if card_url:
-                refs = bc.extract_video_refs(card_url) or [card_url]
-                page_text = card_url
-                logger.info(f"{LOG} 从小程序卡片转链：{card_url}")
+        refs: list[str] = []
+        page = None
+        try:
+            for item in collect_event_link_refs(event):
+                ref = str(item.get("ref") or "")
+                if not ref:
+                    continue
+                if ref not in refs:
+                    refs.append(ref)
+                if page is None and item.get("page"):
+                    page = int(item["page"])
+        except Exception as exc:
+            logger.warning(f"{LOG} 指令链接解析失败：{exc}")
         if not refs:
             event.should_call_llm(True)  # 纯指令回复，不要再触发默认 LLM
-            yield event.plain_result("用法：/看视频 <B站链接或BV号>")
+            yield event.plain_result(
+                "用法：/看视频 <B站链接或BV号>（也可以引用带链接/卡片的消息）"
+            )
             return
         active = self._active.get(event.unified_msg_origin)
         if active is not None:
@@ -998,7 +1169,7 @@ class BilibiliEyesPlugin(Star):
             "kind": "video",
             "refs": refs,
             "ref": refs[0],
-            "page": bc.extract_page(page_text),
+            "page": page,
             "ignored": max(0, len(refs) - 1),
             "message_id": self._event_message_id(event),
             "created": time.time(),
@@ -1257,13 +1428,23 @@ class BilibiliEyesPlugin(Star):
 
     @filter.llm_tool(name="bilibili_watch")
     async def tool_watch(self, event: AstrMessageEvent, bvid: str):
-        """看一个 B 站视频，返回你刚才观看后看到的客观内容。
+        """看一个 B 站视频，返回你刚才观看后看到的客观内容（画面/字幕/评论等）。
+
+        什么时候调用：
+        - 用户明确想让你看、总结、评价、解释或回答与某个 B站视频内容有关的问题；
+        - 用户消息或引用消息里带 B站链接，并且你判断需要看到视频内容才能回答。
+        什么时候不要调用：用户只是分享链接、随口提到、或问题与视频内容无关时，
+        不要调用，直接按普通聊天回复即可。
+        用户给的链接不要自己直接抓取（站外直连会 404/风控），要看内容只能用本工具。
 
         Args:
-            bvid(string): B站 BV 号、av 号或视频链接
+            bvid(string): B站视频链接（含 b23.tv 短链）、BV 号或 av 号；引用消息里的链接原样传入即可，要指定分P时带上 ?p=3
         """
+
         if not self._bool_opt("enabled"):
             return self._text_tool_result("B站观看功能未启用。")
+        if not self._session_allowed(event):
+            return self._text_tool_result("当前会话未启用 B站观看功能。")
         if not self._quota_ok(event):
             return self._text_tool_result("今天的观看次数已用完。")
         refs = bc.extract_video_refs(str(bvid or "")) or [str(bvid or "").strip()]
@@ -1280,25 +1461,11 @@ class BilibiliEyesPlugin(Star):
                     job, event, refs[0], bc.extract_page(str(bvid))
                 )
             if not digest:
-                return self._text_tool_result("这次没看成（可能网络/风控/无视觉），请稍后再试。")
-            self._materials.put(umo, material, digest)
-            self._session_materials[umo] = {
-                "kind": "video",
-                "digest": digest,
-                "bvid": material.video.bvid,
-                "aid": material.video.aid,
-                "cid": material.video.cid,
-                "page": material.video.page,
-                "title": material.video.title,
-                "up_uid": material.video.up_uid,
-                "up_name": material.video.up_name,
-                "pinned": [
-                    str(item.content)
-                    for item in material.comments
-                    if getattr(item, "pinned", False)
-                ],
-                "created": time.time(),
-            }
+                return self._text_tool_result(
+                    "这次没看成（可能网络/风控/无视觉）。不要编造视频内容，"
+                    "用你自己的话告诉用户没看成，可以稍后再试。"
+                )
+            self._remember_session_video(event, material, digest)
             return self._text_tool_result(
                 sa.build_main_model_prompt(
                     digest,
@@ -1309,7 +1476,93 @@ class BilibiliEyesPlugin(Star):
             )
         except Exception as exc:
             logger.warning(f"{LOG} 工具观看失败：{exc}")
-            return self._text_tool_result("这次没看成（网络/风控/无视觉），请稍后再试。")
+            return self._text_tool_result(
+                "这次没看成（网络/风控/无视觉）。不要编造视频内容，"
+                "用你自己的话告诉用户没看成，可以稍后再试。"
+            )
+        finally:
+            self._active.pop(umo, None)
+
+    @filter.llm_tool(name="bilibili_video")
+    async def tool_local_video(self, event: AstrMessageEvent, index: str = "1"):
+        """观看用户直接发送或引用的视频文件，返回你观看后记得的客观内容。
+
+        什么时候调用：用户发了视频，并且希望你看看、总结、评价或回答视频内容相关的问题。
+        什么时候不要调用：只是分享视频、不需要你看内容时，直接按普通聊天回复。
+        这种视频没有 B站字幕、评论和简介，文字证据来自内嵌字幕 OCR 与 ASR，
+        其余依据画面；不要自己读取文件路径，也不要在失败时编造视频内容。
+        档位（普通/增强/极致）与 B站视频一致，由插件配置决定。
+
+        Args:
+            index(string): 第几个视频文件，从 "1" 开始；默认 "1"
+        """
+
+        if not self._bool_opt("enabled"):
+            return self._text_tool_result("B站观看功能未启用。")
+        if not self._bool_opt("local_video_enabled"):
+            return self._text_tool_result("聊天视频解析未启用。")
+        if not self._session_allowed(event):
+            return self._text_tool_result("当前会话未启用视频解析。")
+        videos = collect_event_videos(event)
+        if not videos:
+            return self._text_tool_result(
+                "这条消息里没有找到视频文件；如果用户给的是 B站链接，请用 bilibili_watch。"
+            )
+        try:
+            wanted = int(str(index or "1").strip() or "1")
+        except Exception:
+            wanted = 1
+        if wanted < 1 or wanted > len(videos):
+            return self._text_tool_result(
+                f"这条消息只有 {len(videos)} 个视频文件，index 应为 1~{len(videos)}。"
+            )
+        if not self._quota_ok(event):
+            return self._text_tool_result("今天的观看次数已用完。")
+        umo = event.unified_msg_origin
+        active = self._active.get(umo)
+        if active is not None:
+            return self._text_tool_result(
+                f"正在处理上一个任务（{active.stage}），请稍等一下再试。"
+            )
+        job = Job(started=time.monotonic(), stage="读取视频文件", bvid=f"local:{wanted}")
+        self._active[umo] = job
+        try:
+            async with self._semaphore:
+                material, digest = await self._collect_local_video_once(
+                    job, event, videos[wanted - 1]
+                )
+            if not digest:
+                return self._text_tool_result(
+                    "这个视频没整理出内容（可能无视觉/无字幕/超时）。"
+                    "不要编造视频内容，用你自己的话告诉用户没看成。"
+                )
+            self._remember_session_video(event, material, digest)
+            return self._text_tool_result(
+                sa.build_main_model_prompt(
+                    digest,
+                    0,
+                    guard=self._bool_opt("injection_guard"),
+                    template=str(self._opt("main_model_prompt_template") or ""),
+                )
+            )
+        except LocalVideoError as exc:
+            logger.info(f"{LOG} 聊天视频解析失败：{exc}")
+            return self._text_tool_result(
+                f"这个视频没法解析：{exc}。不要编造视频内容，"
+                "用你自己的话向用户说明，并建议换一个视频或稍后再试。"
+            )
+        except bc.BiliError as exc:
+            logger.info(f"{LOG} 聊天视频受限：{exc.reason} {exc.detail}")
+            return self._text_tool_result(
+                f"这个视频没法解析：{sa.failure_status(exc.reason)}。"
+                "不要编造视频内容，用你自己的话向用户说明。"
+            )
+        except Exception as exc:
+            logger.warning(f"{LOG} 聊天视频工具异常：{exc}")
+            return self._text_tool_result(
+                "这次没能看完这个视频（可能超时/格式不支持）。"
+                "不要编造视频内容，用你自己的话告诉用户没看成。"
+            )
         finally:
             self._active.pop(umo, None)
 
@@ -1520,9 +1773,7 @@ class BilibiliEyesPlugin(Star):
         if path is None:
             client = self._client()
             try:
-                stream, _height = await self._run(
-                    client.get_playurl, material.video.bvid, material.video.cid
-                )
+                stream = await self._stream_url_for(material)
                 out_dir = self._data_dir() / "frames" / material.video.bvid
                 pairs = await self._run(
                     client.extract_frames,
@@ -1603,6 +1854,245 @@ class BilibiliEyesPlugin(Star):
                 if lock is not None and not lock.locked():
                     self._video_locks.pop(key, None)
 
+    def _remember_session_video(self, event, material: bc.Material, digest: str) -> None:
+        """登记最近观看的视频，供追问/原文/截帧工具复用。"""
+
+        umo = event.unified_msg_origin
+        self._materials.put(umo, material, digest or "")
+        self._session_materials[umo] = {
+            "kind": "video",
+            "digest": digest or "",
+            "bvid": material.video.bvid,
+            "aid": material.video.aid,
+            "cid": material.video.cid,
+            "page": material.video.page,
+            "title": material.video.title,
+            "up_uid": material.video.up_uid,
+            "up_name": material.video.up_name,
+            "local": bool(material.local_video),
+            "pinned": [
+                str(item.content)
+                for item in material.comments
+                if getattr(item, "pinned", False)
+            ],
+            "created": time.time(),
+        }
+
+    # -- 本地视频（聊天里直接发送/引用的视频文件） ---------------------
+
+    def _local_video_dir(self) -> Path:
+        path = self._data_dir() / "local_videos"
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def _cleanup_local_videos(self) -> int:
+        """按保留小时数清理聊天视频原件；0 = 不自动清理。"""
+
+        keep_hours = self._int_opt("local_video_keep_hours", 24)
+        if keep_hours <= 0:
+            return 0
+        deadline = time.time() - keep_hours * 3600
+        removed = 0
+        try:
+            for path in self._local_video_dir().glob("*"):
+                if not path.is_file():
+                    continue
+                try:
+                    if path.stat().st_mtime < deadline:
+                        path.unlink(missing_ok=True)
+                        removed += 1
+                except OSError:
+                    pass
+        except Exception as exc:
+            logger.warning(f"{LOG} 聊天视频清理失败：{exc}")
+        if removed:
+            logger.info(f"{LOG} 清理过期聊天视频 {removed} 个")
+        return removed
+
+    def _store_local_video(self, source: Path, name: str) -> tuple[Path, str]:
+        """把视频复制到插件 data 目录并按内容摘要去重，返回 (路径, sha1)。"""
+
+        limit_mb = self._int_opt("local_video_max_mb", 300)
+        digest = hashlib.sha1()
+        size = 0
+        with source.open("rb") as handle:
+            while True:
+                chunk = handle.read(1024 * 1024)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if limit_mb > 0 and size > limit_mb * 1024 * 1024:
+                    raise LocalVideoError(f"视频超过 {limit_mb}MB 上限")
+                digest.update(chunk)
+        sha1 = digest.hexdigest()
+        suffix = source.suffix.lower()
+        if suffix not in {".mp4", ".mov", ".mkv", ".flv", ".webm", ".avi", ".m4v", ".ts"}:
+            suffix = ".mp4"
+        lock = getattr(self, "_local_store_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._local_store_lock = lock
+        with lock:
+            dest = self._local_video_dir() / f"{sha1}{suffix}"
+            try:
+                if source.resolve() == dest.resolve():
+                    return dest, sha1
+            except OSError:
+                pass
+            if not dest.exists():
+                tmp = dest.with_name(f".{sha1}.part")
+                try:
+                    with source.open("rb") as src, tmp.open("wb") as out:
+                        while True:
+                            chunk = src.read(1024 * 1024)
+                            if not chunk:
+                                break
+                            out.write(chunk)
+                    tmp.replace(dest)
+                except Exception:
+                    tmp.unlink(missing_ok=True)
+                    raise
+        return dest, sha1
+
+    async def _import_video_component(self, event, component) -> tuple[Path, str]:
+        """下载/复制消息里的视频组件，返回 (插件目录路径, 内容摘要)。"""
+
+        name = _video_component_name(component)
+        if not self._bool_opt("local_video_enabled"):
+            raise LocalVideoError("聊天视频解析未启用")
+        timeout = max(30, min(180, self._int_opt("prepare_timeout_video", 240) // 2))
+        try:
+            source = await asyncio.wait_for(
+                component.convert_to_file_path(), timeout=timeout
+            )
+        except asyncio.TimeoutError as exc:
+            raise LocalVideoError("视频文件下载超时") from exc
+        except Exception as exc:
+            raise LocalVideoError(f"视频文件无法读取（{type(exc).__name__}）") from exc
+        source_path = Path(str(source or ""))
+        if not source_path.is_file():
+            raise LocalVideoError("视频文件下载失败")
+        try:
+            from astrbot.core.utils.astrbot_path import get_astrbot_temp_path
+
+            temp_root = Path(get_astrbot_temp_path()).resolve()
+            if source_path.resolve().is_relative_to(temp_root):
+                tracker = getattr(event, "track_temporary_local_file", None)
+                if callable(tracker):
+                    tracker(str(source_path))
+        except Exception:
+            pass
+        try:
+            path, sha1 = await self._run(self._store_local_video, source_path, name)
+        except LocalVideoError:
+            raise
+        except Exception as exc:
+            raise LocalVideoError(f"视频落盘失败（{type(exc).__name__}）") from exc
+        logger.info(f"{LOG} 聊天视频已落盘：{path.name}（{name}）")
+        return path, sha1
+
+    async def _prepare_local_material(
+        self,
+        event,
+        path: Path,
+        sha1: str,
+        name: str,
+        job: Job,
+    ) -> bc.Material:
+        """为本地视频收集材料：只做 OCR 与 ASR，不访问 B站接口。"""
+
+        client = self._client()
+        job.stage = "读取视频信息"
+        duration, _width, _height = await self._run(client.probe_media, path)
+        if duration <= 0:
+            raise LocalVideoError("无法读取视频时长（文件可能损坏或格式不支持）")
+        max_minutes = self._int_opt("max_duration_minutes", 90)
+        if max_minutes > 0 and duration > max_minutes * 60:
+            raise bc.BiliError("too_long", f"视频时长 {duration}s")
+        sender_name = ""
+        try:
+            sender_name = str(event.get_sender_name() or "").strip()
+        except Exception:
+            sender_name = ""
+        bvid = bc.local_video_key(sha1)
+        video = bc.VideoInfo(
+            bvid=bvid,
+            aid=0,
+            cid=0,
+            page=1,
+            page_count=1,
+            title=name or path.name,
+            up_name=sender_name or "聊天视频",
+            up_uid=0,
+            duration=duration,
+            desc="",
+            pubdate=int(time.time()),
+            views=0,
+            danmaku=0,
+            replies=0,
+            likes=0,
+            coins=0,
+            favorites=0,
+            shares=0,
+        )
+        job.bvid = bvid
+        job.title = video.title
+        material = bc.Material(video=video, local_video=path)
+        material.official_status = "absent"
+        if self._cache is not None:
+            cached = self._cache.get(bvid, 1, self._cache_variant())
+            if cached:
+                record = self._cache.get_record(bvid, 1)
+                meta = (record or {}).get("meta") or {}
+                if self._bool_opt("ocr_subtitle_enabled") and (
+                    not meta.get("ocr_checked")
+                    or meta.get("ocr_engine_version") != OCR_VERSION
+                ):
+                    cached = None
+            if cached:
+                material.cached_digest = cached
+                job.stage = "命中缓存"
+                return material
+        job.stage = "识别内嵌字幕"
+        if self._bool_opt("include_subtitle"):
+            await self._fill_ocr_subtitles(material, client, job)
+            await self._transcribe_audio_if_needed(material, event, job)
+        else:
+            material.ocr_status = "disabled"
+            material.asr_status = "disabled"
+            material.warnings.append("读取字幕已关闭：本次只用画面理解视频")
+        return material
+
+    async def _collect_local_video_once(
+        self, job: Job, event, video_entry: dict
+    ) -> tuple[bc.Material, str | None]:
+        """本地视频：落盘 → 探测 → OCR/ASR → 子代理笔记（同样走三档模式）。"""
+
+        self._cleanup_local_videos()
+        path, sha1 = await self._import_video_component(
+            event, video_entry.get("component")
+        )
+        variant = self._cache_variant()
+        key = f"local:{sha1}|1{('|' + variant) if variant else ''}"
+        lock = self._video_locks.setdefault(key, asyncio.Lock())
+        if lock.locked():
+            logger.info(f"{LOG} 本地视频 single-flight 等待：{key}")
+        async with lock:
+            self._prune_video_results()
+            hit = self._video_results.get(key)
+            if hit and time.monotonic() - hit[0] <= VIDEO_RESULT_TTL_SECONDS:
+                return hit[1], hit[2]
+            name = str(video_entry.get("name") or path.name)
+            material = await self._prepare_local_material(
+                event, path, sha1, name, job
+            )
+            self._save_transcript(material)
+            job.stage = "整理内容"
+            digest = await self._digest(material, event, job)
+            self._video_results[key] = (time.monotonic(), material, digest)
+            self._prune_video_results()
+            return material, digest
+
     async def _collect_video_once(
         self, job: Job, event, ref: str, page: int | None
     ) -> tuple[bc.Material, str | None]:
@@ -1634,26 +2124,7 @@ class BilibiliEyesPlugin(Star):
             job, event, ref, pending.get("page")
         )
         job.stage = "整理内容"
-        self._materials.put(
-            event.unified_msg_origin, material, digest or ""
-        )
-        self._session_materials[event.unified_msg_origin] = {
-            "kind": "video",
-            "digest": digest or "",
-            "bvid": material.video.bvid,
-            "aid": material.video.aid,
-            "cid": material.video.cid,
-            "page": material.video.page,
-            "title": material.video.title,
-            "up_uid": material.video.up_uid,
-            "up_name": material.video.up_name,
-            "pinned": [
-                str(item.content)
-                for item in material.comments
-                if getattr(item, "pinned", False)
-            ],
-            "created": time.time(),
-        }
+        self._remember_session_video(event, material, digest or "")
         guard = self._bool_opt("injection_guard")
         template = str(self._opt("main_model_prompt_template") or "")
         if digest:
@@ -1777,11 +2248,7 @@ class BilibiliEyesPlugin(Star):
         failed_chunks = 0
         total_chunks = max(1, (transcribed_seconds + chunk_seconds - 1) // chunk_seconds)
         try:
-            info = await self._run(
-                client.get_stream_info,
-                material.video.bvid,
-                material.video.cid,
-            )
+            info = await self._stream_info_for(material)
             source = info.audio_url or info.video_url
             if not source:
                 material.asr_status = "no_audio"
@@ -1968,6 +2435,30 @@ class BilibiliEyesPlugin(Star):
             material.secondary_lang = ""
             material.secondary_lang_doc = ""
 
+    async def _stream_info_for(self, material: bc.Material) -> bc.StreamInfo:
+        """B站视频取播放流；本地视频直接指向落盘文件。"""
+
+        if material.local_video:
+            path = str(material.local_video)
+            return bc.StreamInfo(video_url=path, audio_url=path, height=0)
+        client = self._client()
+        return await self._run(
+            client.get_stream_info,
+            material.video.bvid,
+            material.video.cid,
+        )
+
+    async def _stream_url_for(self, material: bc.Material) -> str:
+        if material.local_video:
+            return str(material.local_video)
+        client = self._client()
+        stream, _height = await self._run(
+            client.get_playurl,
+            material.video.bvid,
+            material.video.cid,
+        )
+        return stream
+
     async def _fill_ocr_subtitles(
         self, material: bc.Material, client, job: Job
     ) -> bool:
@@ -1984,9 +2475,7 @@ class BilibiliEyesPlugin(Star):
             )
             job.stage = "内嵌字幕 OCR"
         try:
-            info = await self._run(
-                client.get_stream_info, material.video.bvid, material.video.cid
-            )
+            info = await self._stream_info_for(material)
             result = await self._run(
                 ocr.extract_embedded_subtitles,
                 client,
@@ -2256,6 +2745,7 @@ class BilibiliEyesPlugin(Star):
                     {
                         "title": material.video.title,
                         "mode": self._video_mode(),
+                        "local": bool(material.local_video),
                         "official_status": material.official_status,
                         "asr_status": material.asr_status,
                         "frame_plan": material.frame_plan,
@@ -2329,11 +2819,7 @@ class BilibiliEyesPlugin(Star):
         if job:
             job.stage = "增强取帧"
         try:
-            info = await self._run(
-                client.get_stream_info,
-                material.video.bvid,
-                material.video.cid,
-            )
+            info = await self._stream_info_for(material)
         except Exception as exc:
             logger.warning(f"{LOG} 增强模式取流失败：{exc}")
             return False
@@ -2448,11 +2934,7 @@ class BilibiliEyesPlugin(Star):
         if job:
             job.stage = "极致取帧"
         try:
-            info = await self._run(
-                client.get_stream_info,
-                material.video.bvid,
-                material.video.cid,
-            )
+            info = await self._stream_info_for(material)
         except Exception as exc:
             logger.warning(f"{LOG} 极致模式取流失败：{exc}")
             return False
@@ -2678,9 +3160,7 @@ class BilibiliEyesPlugin(Star):
         if job:
             job.stage = "截帧"
         try:
-            stream, _height = await self._run(
-                client.get_playurl, material.video.bvid, material.video.cid
-            )
+            stream = await self._stream_url_for(material)
         except Exception as exc:
             material.warnings.append(f"取流失败：{exc}")
             return
@@ -2905,13 +3385,20 @@ class BilibiliEyesPlugin(Star):
 
     def _fallback_digest(self, material: bc.Material) -> str:
         video = material.video
-        lines = [
-            f"视频：{video.title}",
-            f"UP：{video.up_name}（uid {video.up_uid}）",
-            f"时长：{video.duration}s",
-            sa.format_video_stats(video),
-            f"简介：{video.desc[:500]}",
-        ]
+        if material.local_video:
+            lines = [
+                f"视频文件：{video.title}",
+                f"时长：{video.duration}s",
+                "来源：用户在聊天里发送的视频文件（无 B站简介、字幕、评论、弹幕）",
+            ]
+        else:
+            lines = [
+                f"视频：{video.title}",
+                f"UP：{video.up_name}（uid {video.up_uid}）",
+                f"时长：{video.duration}s",
+                sa.format_video_stats(video),
+                f"简介：{video.desc[:500]}",
+            ]
         if material.subtitles:
             lines.append(
                 "字幕摘录："

@@ -1533,11 +1533,256 @@ def test_web_api_registration_and_cache_listing() -> None:
     print("✅ WebUI：API 注册 / 笔记列表 / 详情读取")
 
 
+def test_trigger_hint_and_quoted_links() -> None:
+    import main as plugin_main
+    from astrbot.api.message_components import Plain, Reply
+
+    class FakeEvent:
+        def __init__(self, text: str = "", components=None):
+            self.message_str = text
+            self.message_obj = SimpleNamespace(
+                message_id="hint-message", message=components or []
+            )
+            self.unified_msg_origin = "test:GroupMessage:hint"
+
+        def get_group_id(self):
+            return ""
+
+        def get_sender_id(self):
+            return "u1"
+
+    plugin = object.__new__(plugin_main.BilibiliEyesPlugin)
+    plugin._config = {**plugin_main.DEFAULT_OPTIONS}
+    plugin._pending = {}
+    plugin._session_materials = {}
+
+    direct = FakeEvent("看看这个 BV1AHnB6NEhM 和 https://b23.tv/AbCdEf?p=2")
+    link_refs = plugin_main.collect_event_link_refs(direct)
+    assert [item["ref"] for item in link_refs] == [
+        "BV1AHnB6NEhM",
+        "https://b23.tv/AbCdEf",
+    ]
+    assert link_refs[1]["page"] == 2
+    hint = plugin._trigger_hint_section(direct)
+    assert "bilibili_watch" in hint and "BV1AHnB6NEhM" in hint and "?p=2" in hint
+    assert "不要自己用其它方式" in hint
+    assert "<local_video_hint>" not in hint
+
+    quoted = FakeEvent(
+        "这个咋样",
+        [
+            Reply(
+                id=9,
+                chain=[Plain(text="分享一个 https://b23.tv/QqQuoted")],
+                message_str="分享一个 https://b23.tv/QqQuoted",
+                sender_nickname="群友",
+            )
+        ],
+    )
+    quoted_refs = plugin_main.collect_event_link_refs(quoted)
+    assert quoted_refs and quoted_refs[0]["quoted"] is True
+    assert quoted_refs[0]["sender"] == "群友"
+    quoted_hint = plugin._trigger_hint_section(quoted)
+    assert "QqQuoted" in quoted_hint
+    assert "引用消息" in quoted_hint and "群友" in quoted_hint
+
+    card_event = FakeEvent(
+        "",
+        [
+            SimpleNamespace(
+                chain=[
+                    SimpleNamespace(
+                        data={
+                            "meta": {
+                                "detail_1": {"qqdocurl": "https://b23.tv/CardLink"}
+                            }
+                        }
+                    )
+                ],
+                message_str="",
+            )
+        ],
+    )
+    card_refs = plugin_main.collect_event_link_refs(card_event)
+    assert card_refs and card_refs[0]["via"] == "card"
+
+    # 自然语言触发已删除：消息不再登记强制观看任务
+    assert not hasattr(plugin_main.BilibiliEyesPlugin, "on_message")
+
+    req = SimpleNamespace(prompt="用户原问题", extra_user_content_parts=[])
+    asyncio.run(plugin.on_llm_request(direct, req))
+    assert req.prompt == "用户原问题"
+    assert any("bilibili_watch" in part.text for part in req.extra_user_content_parts)
+
+    plugin._config = {**plugin_main.DEFAULT_OPTIONS, "nl_trigger_enabled": False}
+    assert plugin._trigger_hint_section(direct) == ""
+    print("✅ 触发契约：链接/引用/卡片只提示不强制，提示注入 extra content")
+
+
+def test_local_video_hint_and_prompt() -> None:
+    import main as plugin_main
+    from astrbot.api.message_components import Reply, Video
+
+    class FakeEvent:
+        def __init__(self, text: str = "", components=None):
+            self.message_str = text
+            self.message_obj = SimpleNamespace(
+                message_id="video-message", message=components or []
+            )
+            self.unified_msg_origin = "test:PrivateMessage:video"
+
+        def get_group_id(self):
+            return ""
+
+        def get_sender_id(self):
+            return "u2"
+
+    plugin = object.__new__(plugin_main.BilibiliEyesPlugin)
+    plugin._config = {**plugin_main.DEFAULT_OPTIONS}
+    plugin._pending = {}
+    plugin._session_materials = {}
+
+    video_event = FakeEvent(
+        "看看这个视频",
+        [
+            Video(file="https://example.com/first.mp4"),
+            Reply(id=2, chain=[Video(file="https://example.com/second.mp4")]),
+        ],
+    )
+    entries = plugin_main.collect_event_videos(video_event)
+    assert [item["index"] for item in entries] == [1, 2]
+    assert entries[0]["source"] == "direct" and entries[1]["source"] == "quoted"
+    assert entries[0]["name"] == "first.mp4"
+    hint = plugin._trigger_hint_section(video_event)
+    assert "<local_video_hint>" in hint and "bilibili_video" in hint
+    assert "第 1 个" in hint and "第 2 个" in hint
+    assert "<bilibili_link_hint>" not in hint
+    assert "bilibili_video" in plugin_main.TOOL_NAMES
+    assert "视频文件" in plugin_main.BilibiliEyesPlugin.tool_local_video.__doc__
+
+    plugin._config = {
+        **plugin_main.DEFAULT_OPTIONS,
+        "local_video_enabled": False,
+    }
+    assert "<local_video_hint>" not in plugin._trigger_hint_section(video_event)
+
+    video = bc.VideoInfo(
+        bvid="LOCAL_ABC123",
+        aid=0,
+        cid=0,
+        page=1,
+        page_count=1,
+        title="聊天视频.mp4",
+        up_name="群友",
+        up_uid=0,
+        duration=2,
+        desc="",
+        pubdate=0,
+    )
+    material = bc.Material(
+        video=video,
+        local_video=Path("C:/tmp/聊天视频.mp4"),
+        subtitles=[(0.0, "你好")],
+        subtitle_source="ocr",
+    )
+    prompt = sa.build_material_prompt(material)
+    header = prompt.split("<video_core_notes>")[0]
+    assert "视频文件" in header and "播放数据" not in header and "UP：" not in header
+    assert "没有评论/弹幕" in header
+    fallback = plugin._fallback_digest(material)
+    assert "视频文件" in fallback and "UP：" not in fallback
+    print("✅ 聊天视频：组件识别 / 提示 / 本地素材提示词与兜底")
+
+
+def test_local_video_ffmpeg_pipeline() -> None:
+    import os
+
+    import imageio_ffmpeg
+
+    import main as plugin_main
+
+    exe = imageio_ffmpeg.get_ffmpeg_exe()
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        src = root / "chat.mp4"
+        result = bc.subprocess.run(
+            [
+                exe,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=2:size=160x120:rate=10",
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=r=16000:cl=mono",
+                "-shortest",
+                "-c:v",
+                "mpeg4",
+                "-c:a",
+                "mp3",
+                "-y",
+                str(src),
+            ],
+            capture_output=True,
+        )
+        assert result.returncode == 0, result.stderr[-500:]
+        assert bc.parse_ffmpeg_probe(
+            "  Duration: 00:00:02.00, start: 0.000000\n"
+            "  Stream #0:0: Video: mpeg4, yuv420p, 160x120"
+        ) == (2, 160, 120)
+
+        client = bc.BiliClient(interval=0)
+        client._ffmpeg = exe
+        assert client.probe_media(src) == (2, 160, 120)
+        stamps = [
+            stamp
+            for stamp, _raw in client.iter_lowres_frames(
+                str(src), fps=2, max_seconds=10, width=4, height=3
+            )
+        ]
+        assert len(stamps) >= 3 and stamps[0] == 0.0
+        pairs = client.extract_frames(
+            str(src), [0.5, 1.5], root / "frames", height=120, max_mb=5
+        )
+        assert len(pairs) == 2 and all(path.exists() for path, _ in pairs)
+        audio = root / "audio.mp3"
+        assert client.extract_audio(str(src), audio, max_seconds=2, max_mb=5)
+        assert audio.exists() and audio.stat().st_size > 0
+
+        plugin = object.__new__(plugin_main.BilibiliEyesPlugin)
+        plugin._config = {**plugin_main.DEFAULT_OPTIONS}
+        local_dir = root / "local_videos"
+        local_dir.mkdir()
+        plugin._local_video_dir = lambda: local_dir
+        first, sha1 = plugin._store_local_video(src, "chat.mp4")
+        assert first.exists() and len(sha1) == 40
+        assert bc.local_video_key(sha1).startswith("LOCAL_")
+        second, sha2 = plugin._store_local_video(src, "chat.mp4")
+        assert second == first and sha2 == sha1
+
+        old_file = local_dir / "old.mp4"
+        old_file.write_bytes(b"x")
+        old_time = time.time() - 48 * 3600
+        os.utime(old_file, (old_time, old_time))
+        plugin._config = {
+            **plugin_main.DEFAULT_OPTIONS,
+            "local_video_keep_hours": 24,
+        }
+        assert plugin._cleanup_local_videos() >= 1
+        assert not old_file.exists()
+    print("✅ 聊天视频：本地 ffmpeg 探测/抽帧/抽音频/落盘去重/过期清理")
+
+
 def test_schema() -> None:
     grouped = json.loads(
         (PLUGIN_DIR / "_conf_schema.json").read_text(encoding="utf-8")
     )
     assert "basic" in grouped and "vision" in grouped and "extreme" in grouped
+    assert "video_files" in grouped
     assert all(
         isinstance(item, dict) and item.get("type") == "object"
         for item in grouped.values()
@@ -1582,10 +1827,17 @@ def test_schema() -> None:
         "extreme_note_other_max",
         "transcript_ttl_hours",
         "transcript_max_entries",
+        "local_video_enabled",
+        "local_video_max_mb",
+        "local_video_keep_hours",
     }
     assert required <= set(schema), required - set(schema)
     assert schema["frame_count"]["default"] == 12
     assert schema["nl_trigger_enabled"]["default"] is True
+    assert "自主" in schema["nl_trigger_enabled"]["hint"]
+    assert schema["local_video_enabled"]["default"] is True
+    assert schema["local_video_max_mb"]["default"] == 300
+    assert schema["local_video_keep_hours"]["default"] == 24
     assert schema["audio_transcription_mode"]["default"] == "no_subtitle"
     assert schema["audio_transcription_chunk_seconds"]["default"] == 300
     assert schema["enhanced_mode"]["default"] is False
@@ -1605,7 +1857,7 @@ def test_schema() -> None:
     meta = (PLUGIN_DIR / "metadata.yaml").read_text(encoding="utf-8")
     assert "name: astrbot_plugin_bilibili_eyes" in meta
     assert "display_name: B站之眼" in meta
-    assert "version: 0.15.2" in meta
+    assert "version: 1.0.0" in meta
     print("✅ 配置 schema / metadata")
 
 
@@ -1672,6 +1924,9 @@ def main() -> int:
     test_expired_cache_selector()
     test_extra_content_injection()
     test_bilibili_up_tool()
+    test_trigger_hint_and_quoted_links()
+    test_local_video_hint_and_prompt()
+    test_local_video_ffmpeg_pipeline()
     test_auth_and_settings_spec()
     test_schema()
     print("\n全部离线测试通过")

@@ -261,14 +261,24 @@ def build_material_prompt(
     budget_note: str = "",
 ) -> str:
     video = material.video
-    parts = [
-        f"视频：{video.title}",
-        f"UP：{video.up_name}（uid {video.up_uid}）",
-        f"分P：{video.page}/{video.page_count} | 时长：{_fmt_time(video.duration)}",
-        f"发布时间：{_fmt_pubdate(video.pubdate)}",
-        format_video_stats(video),
-        f"简介：{normalize_quotes(video.desc[:800]) or '（无）'}",
-    ]
+    local_video = getattr(material, "local_video", None)
+    if local_video:
+        parts = [
+            f"视频文件：{video.title or '（聊天视频）'}",
+            f"时长：{_fmt_time(video.duration)}",
+            "来源说明：这是用户在聊天里直接发送或引用的视频文件，没有 B站简介、"
+            "官方字幕、评论和弹幕；文字证据只能来自内嵌字幕 OCR / ASR，"
+            "其余只能依据画面。没有评论/弹幕时对应栏目写「无」，不要编造观众反应。",
+        ]
+    else:
+        parts = [
+            f"视频：{video.title}",
+            f"UP：{video.up_name}（uid {video.up_uid}）",
+            f"分P：{video.page}/{video.page_count} | 时长：{_fmt_time(video.duration)}",
+            f"发布时间：{_fmt_pubdate(video.pubdate)}",
+            format_video_stats(video),
+            f"简介：{normalize_quotes(video.desc[:800]) or '（无）'}",
+        ]
     if ignored_links > 0:
         parts.append(f"注意：用户消息里还有 {ignored_links} 个额外链接，本次只看第一个。")
     secondary = getattr(material, "secondary_subtitles", []) or []

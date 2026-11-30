@@ -81,6 +81,11 @@ def make_plugin():
     plugin._session_materials = {}
     plugin._pending = {}
     plugin._sessdata_warned = set()
+    plugin._credentials = SimpleNamespace(
+        get_sessdata=lambda: "",
+        save=lambda data: None,
+        clear=lambda: None,
+    )
     return plugin
 
 
@@ -117,9 +122,11 @@ async def run() -> int:
         return "<up_profile>\nfake-up\n</up_profile>"
 
     plugin._prepare_up = fake_prepare
-    req = SimpleNamespace(prompt="用户：看看这个 UP")
+    req = SimpleNamespace(prompt="用户：看看这个 UP", extra_user_content_parts=[])
     await plugin.on_llm_request(event, req)
-    assert "<up_profile>" in req.prompt and "用户：看看这个 UP" in req.prompt
+    injected = "".join(part.text for part in req.extra_user_content_parts)
+    assert "<up_profile>" in injected
+    assert req.prompt == "用户：看看这个 UP"
     assert not plugin._pending and not plugin._active
     assert event._stopped is False
     assert "我去翻一下这个 UP 的主页" in event.sent_text(), event.sent_text()
@@ -135,55 +142,101 @@ async def run() -> int:
         "pinned": ["一键直达 Steam 预购：https://b23.tv/example"],
         "created": time.time(),
     }
-    follow_req = SimpleNamespace(prompt="用户：刚刚那个视频的置顶评论是啥？")
+    follow_req = SimpleNamespace(
+        prompt="用户：刚刚那个视频的置顶评论是啥？", extra_user_content_parts=[]
+    )
     await plugin_follow.on_llm_request(event_follow, follow_req)
-    assert "一键直达 Steam 预购" in follow_req.prompt
-    assert "<video_observation>" in follow_req.prompt
+    follow_text = "".join(part.text for part in follow_req.extra_user_content_parts)
+    assert "一键直达 Steam 预购" in follow_text
+    assert "<video_observation>" in follow_text
     unrelated = FakeEvent("今天晚饭吃什么")
-    unrelated_req = SimpleNamespace(prompt="用户：今天晚饭吃什么")
+    unrelated_req = SimpleNamespace(
+        prompt="用户：今天晚饭吃什么", extra_user_content_parts=[]
+    )
     await plugin_follow.on_llm_request(unrelated, unrelated_req)
-    assert "一键直达 Steam 预购" not in unrelated_req.prompt
+    assert not unrelated_req.extra_user_content_parts
     print("✅ 追问注入（30 分钟内）且不污染无关消息")
 
-    # 3) 自然语言视频触发
+    # 3) 自然语言链接只给提示，不再强制观看
+    from astrbot.api.message_components import Plain, Reply
+
     plugin2 = make_plugin()
     event2 = FakeEvent("看看这个视频 BV1AHnB6NEhM")
-    await plugin2.on_message(event2)
-    pending = plugin2._pending.get(event2.unified_msg_origin, {})
-    assert pending.get("kind") == "video" and pending.get("ref") == "BV1AHnB6NEhM", pending
-    assert event2._stopped is False
-    print("✅ 自然语言视频触发登记 pending")
-
-    # 3b) QQ 小程序卡片转链后登记 pending
-    plugin_card = make_plugin()
-    event_card = FakeEvent("")
-    event_card.message_obj = SimpleNamespace(
-        raw_message={
-            "meta": {
-                "detail_1": {"qqdocurl": "https://b23.tv/AbCdEf"}
-            }
-        },
-        message=[],
+    hint = plugin2._trigger_hint_section(event2)
+    assert "bilibili_watch" in hint and "BV1AHnB6NEhM" in hint, hint
+    assert "不要自己用其它方式" in hint
+    assert not plugin2._pending, "自然语言不应登记强制观看任务"
+    hint_req = SimpleNamespace(prompt="用户：看看这个视频", extra_user_content_parts=[])
+    await plugin2.on_llm_request(event2, hint_req)
+    assert any(
+        "bilibili_watch" in part.text
+        for part in hint_req.extra_user_content_parts
     )
-    await plugin_card.on_message(event_card)
-    card_pending = plugin_card._pending.get(event_card.unified_msg_origin, {})
-    assert "AbCdEf" in str(card_pending.get("ref")), card_pending
-    print("✅ QQ小程序卡片转链触发")
+    assert event2._stopped is False
+    print("✅ 自然语言链接：提示模型自主调用，不登记 pending")
 
-    # 4) 指令消息不会被自然语言分支重复登记
+    # 3b) 引用消息里的链接/卡片也会进提示
+    quoted_event = FakeEvent("这个咋样")
+    quoted_event.message_obj = SimpleNamespace(
+        message_id="quoted-message",
+        message=[
+            Reply(
+                id=7,
+                chain=[Plain(text="分享 https://b23.tv/QuotedLink")],
+                message_str="分享 https://b23.tv/QuotedLink",
+                sender_nickname="群友",
+            )
+        ],
+    )
+    quoted_hint = plugin2._trigger_hint_section(quoted_event)
+    assert "QuotedLink" in quoted_hint and "引用消息" in quoted_hint
+    print("✅ 引用消息链接进入提示（不再被 404 直链拦截）")
+
+    # 3c) 聊天视频文件提示
+    from astrbot.api.message_components import Video
+
+    plugin_video = make_plugin()
+    video_event = FakeEvent("看看")
+    video_event.message_obj = SimpleNamespace(
+        message_id="video-message",
+        message=[Video(file="https://example.com/clip.mp4")],
+    )
+    video_hint = plugin_video._trigger_hint_section(video_event)
+    assert "<local_video_hint>" in video_hint and "bilibili_video" in video_hint
+    assert "clip.mp4" in video_hint
+    print("✅ 聊天视频文件：提示模型调用 bilibili_video")
+
+    # 4) 指令消息仍然直接触发插件
     plugin3 = make_plugin()
-    event3 = FakeEvent("看主页 2431982")
-    await plugin3.on_message(event3)
-    assert not plugin3._pending
-    print("✅ 指令消息不被自然语言分支重复登记")
+    event3 = FakeEvent("看视频 BV1AHnB6NEhM")
+    async for _ in plugin3.cmd_watch(event3):
+        pass
+    pending3 = plugin3._pending.get(event3.unified_msg_origin, {})
+    assert pending3.get("kind") == "video" and pending3.get("ref") == "BV1AHnB6NEhM"
+    print("✅ /看视频 指令仍登记 pending（命令直接触发）")
 
-    # 4b) UP 主不再支持自然语言触发
-    plugin3b = make_plugin()
-    for text in ("这个 up 主叫啥名字", "看看这个 UP 的主页", "space.bilibili.com/2431982"):
-        event3b = FakeEvent(text)
-        await plugin3b.on_message(event3b)
-        assert not plugin3b._pending, text
-    print("✅ UP 主自然语言触发已移除（仅限 /看主页）")
+    # 4a) 引用消息里的链接也能被 /看视频 使用
+    plugin3a = make_plugin()
+    quoted_cmd_event = FakeEvent("看视频")
+    quoted_cmd_event.message_obj = SimpleNamespace(
+        message_id="quoted-command",
+        message=[
+            Reply(
+                id=8,
+                chain=[Plain(text="https://b23.tv/QuotedCmd")],
+                message_str="https://b23.tv/QuotedCmd",
+            )
+        ],
+    )
+    async for _ in plugin3a.cmd_watch(quoted_cmd_event):
+        pass
+    pending3a = plugin3a._pending.get(quoted_cmd_event.unified_msg_origin, {})
+    assert "QuotedCmd" in str(pending3a.get("ref")), pending3a
+    print("✅ /看视频 可读取引用消息里的链接")
+
+    # 4b) UP 主自然语言触发已移除，且 on_message 不再存在
+    assert not hasattr(plugin_main.BilibiliEyesPlugin, "on_message")
+    print("✅ 自然语言 on_message 已删除（仅保留工具+提示）")
 
     # 5) 无活跃任务时不发/不拦等待提示
     plugin4 = make_plugin()
@@ -330,7 +383,7 @@ async def run() -> int:
         await asyncio.sleep(0.05)
         return SimpleNamespace(video=SimpleNamespace(bvid=ref, page=page))
 
-    async def fake_digest(material, event):
+    async def fake_digest(material, event, job=None):
         counts["digest"] += 1
         return "摘要"
 
@@ -380,10 +433,12 @@ async def run() -> int:
     source = (PLUGIN_DIR / "main.py").read_text(encoding="utf-8")
     assert "asyncio.to_thread(" not in source, "不应再使用默认线程池"
     assert "ThreadPoolExecutor" in source and "def _run(" in source
-    assert "bilibili_up" not in source, "UP 工具应移除，只保留 /看主页 指令"
+    assert "bilibili_up" in source, "UP 工具应保留"
+    assert "bilibili_video" in source, "聊天视频工具应存在"
+    assert "def on_message(" not in source, "自然语言强制触发已删除"
     assert "自然地说出 UP 主名字" in source
     assert "不要主动报 UID" in source
-    print("✅ 阻塞调用全部走插件独立线程池；UP 仅指令")
+    print("✅ 阻塞调用全部走插件独立线程池；触发改为工具+提示")
     return 0
 
 
