@@ -86,6 +86,26 @@ def make_plugin():
         save=lambda data: None,
         clear=lambda: None,
     )
+
+    class _NoWatchers:
+        """测试里默认关闭后台派发，走旧同步 pending 流程。"""
+
+        def enabled(self):
+            return False
+
+        def current_job(self, umo):
+            return None
+
+        def is_busy_for(self, umo):
+            return False
+
+        def snapshot(self):
+            return {}
+
+        async def close(self):
+            return None
+
+    plugin._watchers = _NoWatchers()
     return plugin
 
 
@@ -238,70 +258,10 @@ async def run() -> int:
     assert not hasattr(plugin_main.BilibiliEyesPlugin, "on_message")
     print("✅ 自然语言 on_message 已删除（仅保留工具+提示）")
 
-    # 5) 无活跃任务时不发/不拦等待提示
-    plugin4 = make_plugin()
-    event4 = FakeEvent("在吗")
-    await plugin4.on_waiting(event4)
-    assert not event4.sent and not event4._stopped
-    print("✅ 无活跃任务时不提示")
-
-    # 6) 有活跃任务时，系统核心指令（/stop、/stats 等白名单）放行
-    event5 = FakeEvent("stop")
-    plugin4._active[event5.unified_msg_origin] = plugin_main.Job(
-        started=0, stage="查UP主页", up=True
-    )
-    plugin4._wait_at.clear()
-    await plugin4.on_waiting(event5)
-    assert not event5.sent and not event5._stopped, "核心指令不能被等待提示拦截"
-    event_stats = FakeEvent("stats")
-    await plugin4.on_waiting(event_stats)
-    assert not event_stats.sent and not event_stats._stopped
-    print("✅ /stop、/stats 等核心指令放行")
-
-    # 7) 有活跃任务时，普通聊天也要拦截并提示（避免并发）
-    event6 = FakeEvent("你好呀")
-    plugin4._active[event6.unified_msg_origin] = plugin_main.Job(
-        started=0, stage="取信息"
-    )
-    plugin4._wait_at.clear()
-    await plugin4.on_waiting(event6)
-    assert event6._stopped and "还在看呢" in event6.sent_text(), event6.sent_text()
-    print("✅ 普通聊天被拦截并提示")
-
-    # 8) 非核心指令（例如 /看视频）同样拦截并提示
-    event7 = FakeEvent("看视频 BV1AHnB6NEhM")
-    plugin4._active[event7.unified_msg_origin] = plugin_main.Job(
-        started=0, stage="查UP主页", up=True
-    )
-    plugin4._wait_at.clear()
-    await plugin4.on_waiting(event7)
-    assert event7._stopped and "还在看呢" in event7.sent_text(), event7.sent_text()
-    print("✅ 非核心指令被拦截并提示")
-
-    # 9) 冷却期内只拦截不重复提示
-    event8 = FakeEvent("再问一句")
-    plugin4._active[event8.unified_msg_origin] = plugin_main.Job(
-        started=0, stage="取信息"
-    )
-    sent_before = len(event8.sent)
-    await plugin4.on_waiting(event8)
-    assert event8._stopped and len(event8.sent) == sent_before
-    print("✅ 冷却期内只拦截不刷屏")
-
-    # 9.5) 观看期间普通群聊（未 @bot）静默拦截，避免另起 LLM 打断
-    plugin_w = make_plugin()
-    event_w = FakeEvent("群友普通聊天")
-    event_w.is_at_or_wake_command = False
-    plugin_w._active[event_w.unified_msg_origin] = plugin_main.Job(
-        started=0, stage="截帧"
-    )
-    await plugin_w.on_waiting(event_w)
-    assert event_w._stopped and not event_w.sent
-    print("✅ 观看期间普通群聊静默拦截")
-
-    # 9.6) 普通消息不能消费刚登记的视频 pending
+    # 5) 普通消息不能消费刚登记的视频 pending
     plugin_pending = make_plugin()
-    plugin_pending._pending[event_w.unified_msg_origin] = {
+    pending_owner = FakeEvent("看看这个视频 BV1pending")
+    plugin_pending._pending[pending_owner.unified_msg_origin] = {
         "kind": "video",
         "ref": "BV1pending",
         "message_id": "original-message",
@@ -311,7 +271,7 @@ async def run() -> int:
     event_other.message_obj.message_id = "other-message"
     req_other = SimpleNamespace(prompt="随便聊聊")
     await plugin_pending.on_llm_request(event_other, req_other)
-    assert event_w.unified_msg_origin in plugin_pending._pending
+    assert pending_owner.unified_msg_origin in plugin_pending._pending
     assert "video_observation" not in req_other.prompt
     print("✅ 普通消息不会消费视频待办")
 
@@ -436,9 +396,12 @@ async def run() -> int:
     assert "bilibili_up" in source, "UP 工具应保留"
     assert "bilibili_video" in source, "聊天视频工具应存在"
     assert "def on_message(" not in source, "自然语言强制触发已删除"
+    assert "def on_waiting(" not in source, "后台观看后不再阻塞消息"
+    assert "wait_notice" not in source, "等待拦截配置应移除"
+    assert "eyes_background" in source, "后台观看调度应接入"
     assert "自然地说出 UP 主名字" in source
     assert "不要主动报 UID" in source
-    print("✅ 阻塞调用全部走插件独立线程池；触发改为工具+提示")
+    print("✅ 阻塞调用全部走插件独立线程池；后台观看不阻塞主链路")
     return 0
 
 

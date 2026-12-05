@@ -1,6 +1,6 @@
-# astrbot_plugin_bilibili_eyes · SPEC v1.0
+# astrbot_plugin_bilibili_eyes · SPEC v1.1
 
-> 状态：已与作者确认（2026-10-22）。本文件是实施依据；改需求先改本文件再改代码。
+> 状态：已与作者确认（2026-10-22）；v1.1.0 后台观看与编程式唤醒已于 2026-12-06 补充，见 2.2。本文件是实施依据；改需求先改本文件再改代码。
 
 ## 1. 定位
 
@@ -16,7 +16,7 @@ B 站内容「感知器官」插件：**子代理（眼睛）在隔离上下文�
 | 方式 | 规则 |
 | --- | --- |
 | 链接/视频提示 | 消息本身或引用消息含 B站链接（BV/av/短链/完整链接/小程序卡片）或聊天视频文件时，在 LLM 请求前注入临时提示（`extra_user_content_parts`），由模型自主决定是否调用 `bilibili_watch` / `bilibili_video`；不强制触发 |
-| 指令 | `/看视频 <链接/BV>`（可回复/引用带链接或卡片的消息）、`/看主页 <UID/链接/用户名>`；命令登记待办，在 LLM 请求前完成抓取/笔记注入 |
+| 指令 | `/看视频 <链接/BV>`（可回复/引用带链接或卡片的消息）、`/看主页 <UID/链接/用户名>`；`/看视频` 派发后台观看并立即回复开始提示（ack，不登记同步待办），`/看主页` 仍是快速同步查询 |
 | 总开关 | `nl_trigger_enabled`（WebUI 文案「链接/视频提示」）：false 时不注入链接/视频提示，模型仍可主动调用工具；`/看视频`、`/看主页` 不受影响（重载生效） |
 
 - 同一消息既有视频链接又有 UP 意图 → 视频优先。
@@ -24,6 +24,7 @@ B 站内容「感知器官」插件：**子代理（眼睛）在隔离上下文�
 - 默认只看 P1；链接带 `p=` 看指定分 P。
 - 引用消息里的文本链接、短链、BV 号、小程序卡片都参与识别。
 - 提示明确要求模型不要直接抓取 B站页面/短链（会 404 或风控）。
+- 主模型工具 `bilibili_watch` / `bilibili_video` 调用后为异步派发：插件立即返回“已派发”，观看完成后通过 `AgentWakeupEvent` 唤醒主模型（旧版 AstrBot 退回同步，见 2.2 与 8）。
 
 ### 2.1 2026-11 触发契约调整（v1.0.0）
 
@@ -33,6 +34,20 @@ B 站内容「感知器官」插件：**子代理（眼睛）在隔离上下文�
 - 聊天视频没有 B站字幕、评论、简介，文字证据只来自内嵌字幕 OCR 与 ASR，其余依据画面；失败时工具明确要求模型不要编造内容；
 - 新配置组 `video_files`：`local_video_enabled`（默认开，关闭后工具不可用）、`local_video_max_mb`（默认 300，0 = 不限制）、`local_video_keep_hours`（默认 24，0 = 不自动清理；过期文件在插件启动或新聊天视频落盘前清理）；
 - 移除 `cooldown_seconds`：原自然语言强制触发的同会话冷却随触发契约调整一起删除。
+
+### 2.2 2026-12 后台观看与编程式唤醒（v1.1.0）
+
+- 删除 `on_waiting` 事件处理器：观看期间不再 `stop_event()` 拦截普通聊天/指令，也不再发送“等待提示”；
+- 删除旧配置组 `waiting`（`wait_notice_enabled` / `wait_notice_allow_commands` / `wait_notice_template` / `wait_notice_cooldown_seconds` / `wait_notice_stop_event`），删除 `prepare_timeout_video`；
+- 新增 `eyes_background.BackgroundWatchManager`：`bilibili_watch` / `bilibili_video` 工具和 `/看视频` 指令只负责派发任务并立即返回；`/看视频` 派发后立即回复开始提示（ack），不再登记同步 pending；
+- 后台任务在独立链路执行取流 / 字幕 / 内嵌字幕 OCR / ASR / 评论 / 弹幕 / 截帧 / 子代理笔记，不占用主模型请求，也不受 AstrBot 本地工具 300s 超时挤压；
+- 派发时抓取同一会话最近的聊天记录与触发消息（含引用文本）作为 `context_text`（截断到约 1500 字），随结果一起回传；
+- 完成后构造唤醒 prompt：成功 = `<system_reminder>`（不要提子代理/后台任务/工具/系统，不要重复调用看视频工具，不要编造；用户已转话题则先自然回应结果再接当前话题）+ 笔记本体（沿用 `main_model_prompt_template`）+ `<trigger_context>`；失败/超时同样唤醒主模型说明没看成；
+- 唤醒通过 AstrBot 4.30+ 的 `AgentWakeupEvent` 进入同一会话事件队列（`source=plugin`、`source_id=astrbot_plugin_bilibili_eyes`、携带 `source_event`），事件带 `_astrbot_bilibili_eyes_wakeup` extra 与 `event_kind=agent_wakeup`；`on_llm_request` 对唤醒事件跳过链接提示/追问摘要注入；
+- 调度策略：并发上限 `background_max_concurrency`（默认 2）；`background_busy_policy=queue`（默认，排队）/ `reject`（直接拒收）；`background_queue_limit`（默认 8，queue 超过上限拒收）；同会话同 kind+label 的重复任务返回 `duplicate` 并复用现有任务；
+- 兜底与心跳：`background_timeout_seconds`（默认 3600，0 = 不设）硬超时；`background_heartbeat_seconds`（默认 300，0 = 关闭）写心跳日志，`background_heartbeat_notice`（默认关）开启后按 `background_notice_template` 向会话发“还在看”提示；唤醒失败或平台不可用时退化为直接发一条说明，不丢任务结果；
+- 子代理超时默认值放开：`subagent_timeout` 300、`enhanced_subagent_timeout` 600、`extreme_subagent_timeout` 600；后台 job 的 `_digest` / OCR 预算不再按 285s 压缩，同步回退路径仍保留压缩；
+- 兼容：后台观看 + 编程式唤醒需要 AstrBot 4.30+；4.29.3 等旧版自动退回旧同步观看（工具内等待、指令登记 pending），不会崩；测试新增后台调度/唤醒用例，删除 `tests/test_waiting.py`，CI 改为 4.29.3 + 4.30.2 双矩阵。
 
 ## 3. 功能清单
 
@@ -46,11 +61,11 @@ B 站内容「感知器官」插件：**子代理（眼睛）在隔离上下文�
 | F6 | 热点选帧（弹幕密度 XML + `view_points` + 字幕高信息段 + 均匀保底，共 12 帧） |
 | F7 | 截帧（480P，ffmpeg）与联系图（按需附图用） |
 | F8 | 子代理观影笔记（客观、≤1500 字、带证据/不确定项、无价值判断） |
-| F9 | 主模型工具：`bilibili_watch` / `bilibili_video` / `bilibili_up` / `bilibili_ask` / `bilibili_frame` / `bilibili_transcript` |
+| F9 | 主模型工具：`bilibili_watch` / `bilibili_video`（派发即返回，完成后自动回传）/ `bilibili_up` / `bilibili_ask` / `bilibili_frame` / `bilibili_transcript` |
 | F10 | 多链接说明、UP 用户名歧义处理 |
 | F11 | 笔记缓存（BV+P+材料版本，TTL 7 天，LRU 500） |
 | F12 | 原始材料仅会话内临时保留 30 分钟（供追问） |
-| F13 | 等待提示（预制消息，含已工作时间/阶段，不触发主模型） |
+| F13 | 后台观看（派发后立即返回；完成后 `AgentWakeupEvent` 唤醒主模型并回传触发上下文；并发/排队/去重/兜底超时/心跳） |
 | F14 | 限流（每 BV single-flight、全局并发 2、请求间隔/退避、用户日配额） |
 | F15 | 错误状态（结构化 status 交由主模型表达） |
 | F16 | 防提示注入（素材边界标签） |
@@ -104,7 +119,7 @@ B 站内容「感知器官」插件：**子代理（眼睛）在隔离上下文�
 | `frame_height` | int | 480 | 截帧高度 |
 | `subagent_frame_mode` | string | `individual` | individual / contact_sheet_plus（联系图） |
 | `digest_max_chars` | int | 1500 | 笔记上限 |
-| `subagent_timeout` | int | 180 | 子代理超时 |
+| `subagent_timeout` | int | 300 | 子代理超时；后台任务不受本地工具 300s 上限挤压 |
 | `subagent_retries` | int | 1 | 失败重试 |
 | `audio_transcription_enabled` | bool | false | 音频转录（仅桩） |
 
@@ -144,14 +159,18 @@ B 站内容「感知器官」插件：**子代理（眼睛）在隔离上下文�
 | `request_interval` | float | 0.8 | B站请求间隔 |
 | `request_timeout` | int | 20 | 单请求超时 |
 
-### 5.5 等待提示
+### 5.5 后台观看（v1.1.0）
 
 | 配置 | 类型 | 默认 | 说明 |
 | --- | --- | --- | --- |
-| `wait_notice_enabled` | bool | true | 等待提示 |
-| `wait_notice_template` | text | `还在看呢…已经看了 {elapsed}（{stage}），别催啦` | 支持 `{elapsed}`/`{stage}`/`{title}`/`{bv}` |
-| `wait_notice_cooldown_seconds` | int | 15 | 同会话冷却 |
-| `wait_notice_stop_event` | bool | true | 发完拦下本次消息 |
+| `background_enabled` | bool | true | 后台观看；false 时退回旧同步观看 |
+| `background_max_concurrency` | int | 2 | 同时最多几个后台任务 |
+| `background_busy_policy` | string | `queue` | queue=排队（默认）；reject=并发满直接拒收 |
+| `background_queue_limit` | int | 8 | queue 模式排队上限，超过拒收 |
+| `background_timeout_seconds` | int | 3600 | 硬兜底超时；0 = 不设 |
+| `background_heartbeat_seconds` | int | 300 | 心跳日志间隔；0 = 关闭 |
+| `background_heartbeat_notice` | bool | false | 是否向会话发心跳提示（默认只写日志） |
+| `background_notice_template` | text | `还在看…已经看了 {elapsed}（{stage}）` | 支持 `{elapsed}`/`{stage}`/`{title}`/`{bv}` |
 
 ### 5.6 其它
 
@@ -171,15 +190,15 @@ B 站内容「感知器官」插件：**子代理（眼睛）在隔离上下文�
 
 ## 6. 关键流程
 
-### 6.1 看视频
+### 6.1 看视频（v1.1.0 起为后台派发 + 唤醒）
 
-1. 识别 BV / P / 多链接；
-2. 并发/限流检查 → 阶段：`取信息`；
-3. 视频信息 + 字幕（阶段 `取字幕`）+ 评论（阶段 `取评论`）；
-4. 计算热点时间点 → 截 12 帧（阶段 `截帧`）；
-5. 子代理 `llm_generate` 出笔记（阶段 `子代理整理`）；
-6. 工具结果返回笔记文本给主模型 → 主模型回复（不直发笔记）；
-7. 写入笔记缓存；原始材料留会话 TTL 30 分钟。
+1. 派发：主模型调用 `bilibili_watch` / `bilibili_video`，或用户发 `/看视频`；插件做额度/限流检查后登记后台任务并立即返回（工具回“已派发/排队”，指令回 ack）；
+2. 后台任务识别 BV / P / 多链接（派发时已完成并发/排队/去重检查）；
+3. 取视频信息（阶段 `取信息`）→ 字幕（`取字幕`）/ 内嵌字幕 OCR / ASR → 评论（`取评论`）→ 热点截帧（`截帧`）；
+4. 子代理 `llm_generate` 出笔记（阶段 `子代理整理`）；
+5. 完成后构造唤醒 prompt（结果 + 触发上下文），用 `AgentWakeupEvent` 放回同一会话；主模型以自己的身份回复（不直发笔记）；
+6. 写入笔记缓存；原始材料留会话 TTL 30 分钟；
+7. 旧版 AstrBot 无编程式唤醒 API 时，退回工具调用内同步完成并直接返回笔记。
 
 ### 6.2 看 UP 主页
 
@@ -187,9 +206,12 @@ B 站内容「感知器官」插件：**子代理（眼睛）在隔离上下文�
 2. 用户名 → 搜索精确匹配：唯一命中则继续；多候选 → 返回候选（`ambiguous_user`），主模型向用户要 UID；无命中 → `not_found`；
 3. 取主页信息 → 笔记（同子代理或轻量整理）→ 主模型回复。
 
-### 6.3 等待提示
+### 6.3 后台调度与唤醒
 
-- 会话存在活跃任务时，再次 @ 唤醒：直接发 `wait_notice_template`（`{elapsed}` 实时计算、`{stage}` 当前阶段），`stop_event`，不经过主模型；同会话 15 秒冷却。
+- 派发阶段检查：同会话同 kind+label 的 queued/running 任务 → `duplicate`；按 `background_busy_policy`、`background_max_concurrency`、`background_queue_limit` 决定 started / queued / busy / queue_full；
+- 后台 worker 执行任务，`background_timeout_seconds` 兜底；心跳按 `background_heartbeat_seconds` 写日志，`background_heartbeat_notice` 开启时按模板向会话发提示；
+- 完成后以 `AgentWakeupEvent(prompt=成功/失败 prompt, source_event=触发事件)` 入同一会话事件队列唤醒主模型；唤醒失败则退化为直接发一条说明；
+- 旧版 AstrBot 无编程式唤醒 API：工具/指令退回同步管线（工具内等待、指令登记 pending），行为与旧版同步观看一致。
 
 ### 6.4 追问
 
@@ -213,6 +235,7 @@ B 站内容「感知器官」插件：**子代理（眼睛）在隔离上下文�
 ## 8. 兼容性
 
 - AstrBot `>=4.16,<5`（`llm_generate` 4.5.7+；`CallToolResult`/`ImageContent` 见 4.29 验证）；
+- 后台观看 + 编程式唤醒需要 AstrBot 4.30+ 的 `AgentWakeupEvent`（`astrbot.core.platform.agent_wakeup_event`）；4.29.3 等旧版自动退回同步观看，不会崩；
 - 视觉能力按 provider `modalities` 判断；无视觉则文本模式；
 - 与静默时段插件共存：其拦截优先，本插件不绕过。
 
@@ -221,9 +244,9 @@ B 站内容「感知器官」插件：**子代理（眼睛）在隔离上下文�
 | 阶段 | 交付 | 状态 |
 | --- | --- | --- |
 | Phase 0 | 验证脚本：① deepseek-flash 视觉 + 12 帧的耗时/token/质量；② B 站取流+截帧；③ 字幕/评论/弹幕/WBI 直连 | ✅ 完成，见 `phase0/REPORT.md` |
-| Phase 1 | 文本闭环（F1~F4 + 子代理 + 工具 + 等待提示） | ✅ 已实现（v0.7.0，已安装；端到端 25~45s；详见 `docs/PROGRESS.md`） |
+| Phase 1 | 文本闭环（F1~F4 + 子代理 + 工具 + 等待提示） | ✅ 已实现（v0.7.0，已安装；端到端 25~45s；详见 `docs/PROGRESS.md`；等待提示已于 v1.1.0 删除，见 2.2） |
 | Phase 2 | 视觉闭环（F5~F7 + 追问/附图） | ✅ F5/F7/F12 完成；`bilibili_ask`/`bilibili_frame`/联系图已实现；F6 字幕高信息段仍可优化 |
-| Phase 3 | 工程化（F11~F17 + 单测） | 🟡 缓存/错误/等待/单测已有；配置清理、single-flight、CI 待做 |
+| Phase 3 | 工程化（F11~F17 + 单测） | 🟡 缓存/错误/后台调度/单测已有；配置清理、single-flight、CI 待做 |
 | Phase 4 | 文档/配置/安装/上架 | 🟡 README/CHANGELOG/SPEC 已更新；插件市场发布待做 |
 
 ## 10. 验收标准
@@ -231,7 +254,11 @@ B 站内容「感知器官」插件：**子代理（眼睛）在隔离上下文�
 - 带链接/聊天视频文件的消息 → 模型视需要调用工具，她在合理时间内以自己语气回复，内容基于笔记而非转发摘要；
 - 12 帧子代理实测：prompt ~3.4k tokens、单次 ~12s（Phase 0 已确认，见报告）；
 - 无视觉 provider 时降级为文本笔记且明确告知；
-- 等待期间再次唤醒 → 收到预制订阅消息（含已工作时间），不产生额外 LLM 调用；
+- 主模型派发观看后立即拿到“已派发”结果，可以继续聊天；观看期间普通聊天/指令不被拦截；
+- 观看完成后结果 + 触发时的聊天上下文自动回传并唤醒主模型，由主模型用自己的语气回复；用户已转话题时先回应结果再接当前话题；
+- 同一会话重复派发同一视频 → 去重提示；并发满/排队超限按策略提示或拒收，不产生重复任务；
+- 后台任务超时/失败 → 唤醒主模型说明没看成，不编造内容；
+- 旧版 AstrBot（无编程式唤醒）→ 退回同步观看，不崩；
 - 多链接 → 回复中说明只看了第一个；
 - UP 用户名歧义 → 给出候选并请用户给 UID；
 - 缓存命中时重复观看明显变快；
@@ -245,7 +272,7 @@ B 站内容「感知器官」插件：**子代理（眼睛）在隔离上下文�
 - 评论：游客仅 3 条；登录后可翻页。
 - deepseek-flash 视觉：12 帧 prompt=3415 tokens、latency=11.97s、completion=2368（含 reasoning 1550）；
   联系图 1 张 prompt=586 tokens、latency=11.66s、completion=2224。**12 帧原图作为子代理默认输入可行**。
-- 单次观看预估：抓取 ~2s + 截帧 ~11s + 子代理 ~12s ≈ 25s → 等待提示必要。
+- 单次观看预估：抓取 ~2s + 截帧 ~11s + 子代理 ~12s ≈ 25s → 当时认为等待提示必要（v1.1.0 已删除等待提示、改为后台观看，见 2.2）。
 
 ## 12. Phase 1 实现摘要（v0.1.0，2026-10-22）
 
@@ -253,13 +280,13 @@ B 站内容「感知器官」插件：**子代理（眼睛）在隔离上下文�
 
 | 文件 | 作用 |
 | --- | --- |
-| `main.py` | 插件主体：触发/指令/工具/等待提示/观看与 UP 流程/缓存/限流 |
+| `main.py` | 插件主体：触发/指令/工具/等待提示/观看与 UP 流程/缓存/限流（v1.1.0 起等待提示移除、观看改为后台派发，见 2.2） |
 | `eyes_wbi.py` | WBI 签名 + 带 deflate/gzip 解压的 HTTP 客户端 |
 | `eyes_client.py` | B 站数据层：视频/播放器/字幕/评论/弹幕密度/取流截帧/UP 搜索与主页 |
 | `eyes_subagent.py` | 子代理提示词、笔记格式化/截断、主模型提示词、失败状态映射 |
 | `eyes_cache.py` | 笔记缓存（TTL + LRU） |
 | `tests/test_offline.py` | 链接/选帧/缓存/提示词/schema 离线测试（全绿） |
-| `tests/test_waiting.py` | 等待提示与冷却（全绿） |
+| `tests/test_waiting.py` | 等待提示与冷却（全绿；v1.1.0 已删除该测试文件） |
 | `tests/test_live_pipeline.py` | 真实 B 站 + 真实 deepseek-flash 的端到端联调 |
 
 实测（`BV1AHnB6NEhM`）：
@@ -298,6 +325,7 @@ B 站内容「感知器官」插件：**子代理（眼睛）在隔离上下文�
   - UP 准备超时 25s、视频 240s；UP 单接口超时压到 8s，避免风控时长时间挂起；
   - 命令在已有活跃任务时只回等待提示，不重复登记。
 - `tests/test_trigger.py` 增加「/stop 不被拦」「普通聊天不被拦」「仅 B 站请求提示」用例。
+- 历史记录：v1.1.0 起等待提示机制整体删除，改为后台观看 + `AgentWakeupEvent` 唤醒（见 2.2）。
 
 ### v0.1.3 拦截策略修正（2026-10-22）
 
@@ -308,6 +336,7 @@ B 站内容「感知器官」插件：**子代理（眼睛）在隔离上下文�
   其它 B 站请求）都发等待提示并 `stop_event`，避免并发；同会话提示冷却默认 15s，
   冷却内只拦截不重复提示。
 - 这样既不吞掉核心控制指令，也不会让并发请求和子代理任务打架。
+- 历史记录：v1.1.0 起等待提示机制整体删除，改为后台观看 + `AgentWakeupEvent` 唤醒（见 2.2）。
 
 ### v0.1.4 新增（2026-10-22）
 

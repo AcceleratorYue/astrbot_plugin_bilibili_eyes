@@ -3,7 +3,7 @@
 [![CI](https://github.com/AcceleratorYue/astrbot_plugin_bilibili_eyes/actions/workflows/ci.yml/badge.svg)](https://github.com/AcceleratorYue/astrbot_plugin_bilibili_eyes/actions/workflows/ci.yml)
 
 > GitHub：<https://github.com/AcceleratorYue/astrbot_plugin_bilibili_eyes>
-> 最新 Release：<https://github.com/AcceleratorYue/astrbot_plugin_bilibili_eyes/releases/tag/v1.0.0>
+> 最新 Release：<https://github.com/AcceleratorYue/astrbot_plugin_bilibili_eyes/releases/tag/v1.1.0>
 > License：MIT
 
 让主模型「看」B 站内容与聊天视频文件：**子代理（眼睛）在隔离上下文里看视频并整理客观笔记，主模型（脑子）拿笔记后用自己的判断和语气回复**。
@@ -14,7 +14,7 @@
 > 未配置时：没有字幕、评论只有少量、UP 主页和近期投稿经常被风控、视频/主页查询也可能失败。
 > 获取方法见下方「SESSDATA 怎么获取」。
 
-## 当前版本 v1.0.0
+## 当前版本 v1.1.0
 
 - 三种读取模式：普通、增强、**极致模式**；
   - 普通/增强的固定帧数与固定笔记预算保持不变；
@@ -27,13 +27,15 @@
 - 新增 `bilibili_transcript`：主模型可直接查询官方字幕/ASR 原文，不再经过子代理；
 - 原文缓存独立落盘，内存材料过期/重启后仍可回查；
 - 极致模式补齐像素预算布局、场景权重、候选帧质量、超预算二次压缩；
-- 配置页按 11 个板块分组，旧扁平配置自动迁移；
+- 配置页仍按 11 个板块分组（原「等待与反馈」组换成「后台观看」组），旧扁平配置自动迁移；
 - 新增 WebUI 设置中心：概览/登录/视频/原文/11 组配置/缓存/诊断；
 - 支持 B站扫码登录、账号信息与退出回退；
 - 支持回看、追问、单帧截图、UP 主页、简介/字幕/评论/弹幕清洗、笔记缓存；
 - 收到 B站链接/卡片或聊天视频文件时只给模型一条提示，由模型自主调用 `bilibili_watch` / `bilibili_video`，不再强制观看；
 - 新增聊天视频文件分析：私聊直接发送、群聊引用消息里的视频文件，模型可自主调用 `bilibili_video`（`index` 从 "1" 开始）；
-- 引用消息里的文本链接、`b23` 短链、BV 号、小程序卡片都参与识别，`/看视频` 也可直接引用带链接的消息。
+- 引用消息里的文本链接、`b23` 短链、BV 号、小程序卡片都参与识别，`/看视频` 也可直接引用带链接的消息；
+- 后台观看：主模型派发后可以继续聊天，观看完成自动唤醒主模型，并带上触发时的聊天上下文；
+- 子代理超时默认值放开（普通 300 / 增强 600 / 极致 600 秒），后台任务不再被本地工具 300 秒硬超时挤压。
 
 [完整版本记录](CHANGELOG.md) · [极致模式设计](docs/动态截帧方案设计_20261104.md) · [原文直读设计](docs/二次查询直接取原文方案_20261104.md) · [WebUI 设计](docs/WebUI设计方案_20261104.md) · [WebUI/扫码登录方案](docs/WebUI与B站扫码登录更新方案_20261108.md) · [内嵌字幕 OCR 方案](docs/内嵌字幕OCR与ASR优先级增强方案_20261105.md) · [安全策略](SECURITY.md) · [许可证](LICENSE)
 
@@ -42,8 +44,8 @@
 | 方式 | 规则 |
 | --- | --- |
 | 链接/视频提示（模型自主决定） | 消息本身或引用消息里出现 B站链接/BV号/b23 短链/B站小程序卡片，或聊天视频文件时，插件在主模型请求前注入一条临时提示（`extra_user_content_parts`）；模型可自行决定是否调用工具 `bilibili_watch` / `bilibili_video`，**不再强制观看**。提示明确要求不要直接抓取 B站页面/短链（会 404 或风控） |
-| 指令 | `/看视频 <链接/BV>`（也可直接回复/引用一条带链接/卡片的消息）、`/看主页 <UID/链接/用户名>`、`/bili状态`（检查 SESSDATA 与当前 UID）；指令仍然直接触发插件管线，命令登记的待办会在 LLM 请求前完成抓取/笔记注入 |
-| 工具 | `bilibili_watch`（看视频）、`bilibili_video`（看聊天视频文件）、`bilibili_up`（看UP主页）、`bilibili_ask`（追问）、`bilibili_transcript`（查原文）、`bilibili_frame`（截图） |
+| 指令 | `/看视频 <链接/BV>`（也可直接回复/引用一条带链接/卡片的消息）、`/看主页 <UID/链接/用户名>`、`/bili状态`（检查 SESSDATA 与当前 UID）；`/看视频` 派发后台观看后立即回复开始提示（不登记同步待办），`/看主页` 与 `/bili状态` 仍是快速同步查询 |
+| 工具 | `bilibili_watch`（看视频）/ `bilibili_video`（看聊天视频文件）**派发即返回，完成后自动回传结果**；`bilibili_up`（看UP主页）、`bilibili_ask`（追问）、`bilibili_transcript`（查原文）、`bilibili_frame`（截图）仍是同步快速工具 |
 
 消息引用（Reply）里的文本链接、`b23` 短链、BV 号、B站小程序卡片都会参与识别；`/看视频` 也可以直接回复/引用一条带链接的消息使用。
 
@@ -54,6 +56,20 @@
 插件会自动复用当时的摘要，不需要重新看一遍。需要具体画面时，主模型可调用
 `bilibili_frame` 返回某一帧；`bilibili_up` 由模型根据用户是否真的在问 UP 主主页决定是否调用；追问由 `bilibili_ask` 基于会话材料回答，不会重新抓 B 站。
 > 配置项 `nl_trigger_enabled`（WebUI 文案「链接/视频提示」）保留以兼容旧配置：关闭后不再注入链接/视频提示，模型仍可主动调用工具；`/看视频`、`/看主页` 指令不受影响（需重载插件）。
+
+## 后台观看
+
+1.1.0 起，看视频不再阻塞主模型：旧的等待拦截事件处理器、`waiting` 配置组、观看期间的 stop_event 拦截与等待提示，以及视频准备超时配置全部删除。主模型调用工具或用户发 `/看视频` 时，插件只派发任务并立即返回，观看在后台子智能体链路里执行，期间普通聊天和指令不会被拦截。
+
+- **派发即返回**：`bilibili_watch` / `bilibili_video` 立即返回“已派发/排队中/已在后台看/拒收”的结果，不再在工具调用里等 300 秒；`/看视频` 派发后立即回复开始提示（ack）；`/看主页` 仍是快速同步查询。
+- **完成后唤醒主模型**：AstrBot 4.30+ 上，后台任务完成后用 `AgentWakeupEvent` 把“观看结果 + 派发时的聊天上下文”作为一条新的主模型请求放回同一会话，主模型再以自己的身份和语气回复。唤醒提示要求：不要提子代理/后台任务/工具、不要重复调用看视频工具、不要编造；如果用户已经转到别的话题，先自然回应视频结果，再接当前话题。
+- **上下文回传**：派发时抓取同一会话最近的聊天记录和这次触发观看的消息（含引用文本），随结果一起交给主模型，最多约 1500 字。
+- **后台执行内容**：取视频信息 / 字幕 / 内嵌字幕 OCR / ASR / 评论 / 弹幕 / 截帧 / 子代理笔记，与同步观看一致，只是从主模型请求链路挪到了后台。
+- **并发 / 排队 / 拒收**：`background_max_concurrency` 默认 2；`background_busy_policy=queue`（默认）排队，`background_queue_limit` 默认 8，超过上限拒收；`reject` 模式并发满就直接拒收，由主模型告诉用户稍后再试。同一会话重复派发同一个视频会去重，提示“已经在后台看/排队”。
+- **兜底超时 / 心跳**：`background_timeout_seconds` 默认 3600 秒硬兜底，0 = 不设；`background_heartbeat_seconds` 默认 300 秒记一次心跳日志（0 = 关闭），开启 `background_heartbeat_notice` 后才按 `background_notice_template` 向会话发“还在看”提示（模板支持 `{elapsed}` / `{stage}` / `{title}` / `{bv}`）。
+- **超时预算**：后台任务不再被 AstrBot 本地工具 300 秒硬超时挤压，`_digest` / OCR 时间预算不再做 285 秒压缩；子代理超时默认值放开（`subagent_timeout` 300、`enhanced_subagent_timeout` 600、`extreme_subagent_timeout` 600），整体仍由 `background_timeout_seconds` 兜底。
+- **旧版回退**：AstrBot 4.30+ 才有编程式唤醒 API；4.29.3 等旧版会自动退回旧的同步观看，不会崩，但观看会占住工具调用（本地工具 300 秒超时），期间也无法继续聊天。
+- 结果回来之前追问原文/截图，工具会提示这个视频仍在后台观看，不会重新抓取。
 
 ## 三种模式
 
@@ -105,7 +121,7 @@
 
 ```text
 基础与触发 / B站连接 / 画面与模式 / 增强模式 / 极致模式
-音频转录 / 内容采集 / 聊天视频文件 / 提示词 / 缓存与性能 / 等待与反馈
+音频转录 / 内容采集 / 聊天视频文件 / 提示词 / 缓存与性能 / 后台观看
 ```
 
 旧版扁平配置会在插件重载时自动迁移到对应分组；分组和扁平两种读取方式都兼容。
@@ -143,6 +159,7 @@
 | `frame_count` | 12 | 子代理观看帧数（4~16） |
 | `frame_source` | hotspot | hotspot=热点+均匀保底；uniform=纯均匀 |
 | `subagent_frame_mode` | individual | individual=12 帧原图；contact_sheet_plus=按 6 帧/张拆成多张联系图 |
+| `subagent_timeout` | 300 | 普通模式子代理超时（秒）；后台观看不再受本地工具 300s 上限挤压 |
 | `video_mode` | auto | auto/normal/enhanced/extreme；auto 兼容旧 `enhanced_mode` |
 | `frames_per_sheet` | 6 | 普通联系图每张帧数；拆小一些，保证单帧可读 |
 | `enhanced_frames_per_sheet` | 6 | 增强模式每张拼图帧数；24 帧会拆成多张 |
@@ -153,7 +170,7 @@
 | `extreme_readability` | scene | shot/scene/text；决定每张可放几帧 |
 | `extreme_note_core_min/max` | 1500/9000 | 极致核心笔记动态范围 |
 | `extreme_note_other_min/max` | 800/3500 | 极致其他内容动态范围 |
-| `extreme_subagent_timeout` | 300 | 极致子代理超时 |
+| `extreme_subagent_timeout` | 600 | 极致子代理超时 |
 | `transcript_ttl_hours` | 168 | 字幕/ASR 原文缓存小时 |
 | `transcript_max_entries` | 200 | 原文缓存最大条数 |
 | `digest_max_chars` | 2000 | 普通模式核心笔记上限 |
@@ -162,7 +179,7 @@
 | `enhanced_other_max_chars` | 1500 | 增强模式其他客观内容上限 |
 | `enhanced_mode` | 关 | 增强模式：变化选帧 + tiers + 完整 DP 装箱 + 多张 16:9 拼图 |
 | `enhanced_frame_count` | 24 | 增强模式目标帧数 |
-| `enhanced_subagent_timeout` | 300 | 增强模式子代理超时 |
+| `enhanced_subagent_timeout` | 600 | 增强模式子代理超时 |
 | `include_pinned_comment` | 开 | 把 UP 置顶评论纳入笔记 |
 | `injection_guard` | 开 | 素材边界防提示注入 |
 | `subagent_system_prompt` | 空 | 子代理系统提示词；留空用内置故事整理规则 |
@@ -170,16 +187,24 @@
 | `main_model_prompt_template` | 空 | 回传主模型的提示词模板；支持 `{digest}` / `{core_digest}` / `{other_digest}` 等，详见「提示词自定义」 |
 | `ack_enabled` | 开 | 收到请求后先回一句开始提示 |
 | `ack_template_video` / `ack_template_up` | 我去看看…/我去翻一下… | 开始提示文案 |
-| `prepare_timeout_video` / `prepare_timeout_up` | 240 / 25 秒 | 视频 / UP 准备超时 |
+| `prepare_timeout_up` | 25 秒 | UP 主页准备超时（视频准备超时已删除，后台任务由 `background_timeout_seconds` 兜底） |
 | `worker_threads` | 4 | 插件独立线程池大小，抓取/截帧/UP 查询不与其他插件抢线程 |
 | `archive_fallback_enabled` | 开 | 官方空间接口被风控时，用第三方 API 拉近期投稿；只发送 UID，不带 Cookie |
 | `archive_fallback_api` | uapis.cn/... | 第三方投稿 API 地址，可关闭或替换 |
-| `wait_notice_enabled` | 开 | 观看期间再次唤醒时发预制提示（不触发主模型） |
-| `wait_notice_allow_commands` | stop/reset/new/stats 等 | 白名单核心指令：始终放行；其余指令与聊天一律提示并拦截 |
+| `background_enabled` | 开 | 启用后台观看；关闭后退回旧同步观看（会占工具超时，观看期间无法继续聊天） |
+| `background_max_concurrency` | 2 | 同时最多几个后台视频任务 |
+| `background_busy_policy` | queue | queue=排队（默认）；reject=并发满直接拒收，由主模型告诉用户稍后再试 |
+| `background_queue_limit` | 8 | queue 模式下排队上限，超过拒收 |
+| `background_timeout_seconds` | 3600 | 后台任务硬兜底超时（秒）；0 = 不设 |
+| `background_heartbeat_seconds` | 300 | 心跳日志间隔（秒）；0 = 关闭 |
+| `background_heartbeat_notice` | 关 | 只写心跳日志；开启后按模板向会话发“还在看”提示 |
+| `background_notice_template` | 还在看…已经看了 {elapsed}（{stage}） | 心跳提示模板；支持 `{elapsed}` / `{stage}` / `{title}` / `{bv}` |
 | `cache_ttl_hours` | 168 | 笔记缓存 7 天 |
 | `max_duration_minutes` | 90 | 超长视频拒看 |
 
 完整配置见 `_conf_schema.json`。
+
+> 1.1.0 已删除旧的等待提示配置和视频准备超时配置，旧配置会被忽略；后台观看相关配置见上表。
 
 > 第三方投稿兜底只发送 UID，**不会发送 SESSDATA/Cookie**；不信任第三方可把
 > `archive_fallback_enabled` 关掉，只走 B 站官方接口。
@@ -196,7 +221,7 @@
 - 按帧密度计算 tiers；
 - 完整 DP 装箱；
 - 输出多张 **16:9 矩形拼图**（默认 1280×720，24 帧按 6 帧/张拆分）；
-- 笔记预算普通模式 2000 + 1000 字，增强模式 4500 + 1500 字；增强子代理超时 300 秒；
+- 笔记预算普通模式 2000 + 1000 字，增强模式 4500 + 1500 字；增强子代理超时 600 秒；
 - 增强流程失败会自动回退普通模式。
 
 增强模式会忽略 `subagent_frame_mode`，固定输出增强拼图；普通模式仍按原配置工作。
@@ -310,15 +335,14 @@ WebUI 通过 AstrBot 插件页面桥接，不启动独立服务、不占端口�
 
 ## 工作流程
 
-1. 消息或引用消息里的 B站链接/卡片、聊天视频文件 → 注入临时提示，模型自主决定是否调用 `bilibili_watch` / `bilibili_video`；`/看视频`、`/看主页` 指令直接进入管线；
-2. 识别 BV / 分 P / 多链接（只处理第一个）；聊天视频文件按内容 sha1 落盘去重；
-3. 按 `video_mode` 选择普通/增强/极致；
-4. 取视频信息 → 字幕（无字幕时可选 ASR 补转录）→ 热评 → 弹幕/热点；聊天视频只做内嵌字幕 OCR / ASR；
-5. 截帧：普通固定 12 帧；增强固定 24 帧多拼图；极致按文本/画面/时长动态；
-6. 子代理（视觉 provider）看画面 + 字幕/评论，输出核心内容 + 其他客观内容；
-7. 主模型收到笔记，用自己的身份和语气回复（多链接时说明只看了第一个）；
-8. 笔记按 BV+分P 缓存（聊天视频用 `LOCAL_` 伪 BVID）；字幕/ASR 原文另存，供 `bilibili_transcript` 二次查询；
-9. 观看期间再次唤醒 → 发送等待提示；错误只以结构化状态交给主模型。
+1. 主模型/指令派发：消息或引用消息里的 B站链接/卡片、聊天视频文件 → 注入临时提示，模型自主决定是否调用 `bilibili_watch` / `bilibili_video`；主模型调用工具或用户发 `/看视频` 时，插件派发后台任务并立即返回（工具回“已派发”，指令回开始提示）；`/看主页` 仍是同步查询；
+2. 后台执行：识别 BV / 分 P / 多链接（只处理第一个）；聊天视频文件按内容 sha1 落盘去重；按 `video_mode` 选择普通/增强/极致；
+3. 后台采集：取视频信息 → 字幕（无字幕时可选 ASR 补转录）→ 热评 → 弹幕/热点，聊天视频只做内嵌字幕 OCR / ASR；截帧普通固定 12 帧、增强固定 24 帧多拼图、极致按文本/画面/时长动态；
+4. 后台子代理（视觉 provider）看画面 + 字幕/评论，输出核心内容 + 其他客观内容；
+5. 唤醒主模型：观看完成后，把结果和派发时的聊天上下文作为新的主模型请求放回同一会话（AstrBot 4.30+ 的 `AgentWakeupEvent`），主模型用自己的身份和语气回复（多链接时说明只看了第一个）；
+6. 期间主模型可以继续和用户聊别的话题，插件不拦截普通聊天/指令；如果用户已转到别的话题，主模型先自然回应视频结果，再接当前话题；
+7. 笔记按 BV+分P 缓存（聊天视频用 `LOCAL_` 伪 BVID）；字幕/ASR 原文另存，供 `bilibili_transcript` 二次查询；
+8. 观看失败/超时同样唤醒主模型说明，只给结构化状态，不编造内容。
 
 ## 常见问题
 
@@ -330,6 +354,8 @@ WebUI 通过 AstrBot 插件页面桥接，不启动独立服务、不占端口�
   不会重复抓取。
 - **观看次数不够**：`quota_exempt_admins` 默认管理员豁免；也可把 QQ 号加到 `quota_exempt_users`。
 - **UP 介绍带 UID 很怪**：已改为自然说名字，不主动报 UID。
+- **观看期间还能聊天吗**：能。后台观看派发后主模型立即返回，普通聊天和指令不会被拦截；看完成后结果会自动接回同一会话，由主模型继续回复。
+- **一直没等到观看结果**：先确认 AstrBot 版本 ≥ 4.30（旧版没有编程式唤醒，会退回同步观看），再看 WebUI「后台观看」组的并发/排队配置和日志里的 `[B站之眼·后台]` 心跳、唤醒记录。
 
 ## 内容清洗
 
@@ -530,15 +556,18 @@ pip install onnxruntime-directml
 - 游客最高 360P（截帧仍够辨认）；
 - 不做长期记忆（只做插件本地笔记缓存）；
 - 番剧/直播不支持；动态后续再说；
-- 单次观看约 25~35 秒（12 帧 + 子代理），等待提示用于安抚。
+- 单次观看约 25~35 秒（普通模式 12 帧 + 子代理），后台任务耗时随视频长度/模式增加；
+- 旧版 AstrBot（如 4.29.3）没有编程式唤醒 API，会退回同步观看：不会崩，但会占满工具 300 秒超时，观看期间也无法继续聊天；后台观看需要 AstrBot 4.30+。
 
 ## 开发测试
 
 ```bash
-python tests/test_offline.py        # 离线：解析/选帧/缓存/提示词/schema
-python tests/test_waiting.py        # 等待提示
+python tests/test_offline.py        # 离线：解析/选帧/缓存/提示词/schema/后台调度与唤醒
+python tests/test_trigger.py        # 触发契约/工具/指令/观看期间不拦截消息
 python tests/test_live_pipeline.py  # 端到端：真实 B 站 + 真实视觉模型（需本机 provider 配置）
 ```
+
+CI（GitHub Actions）改为双版本矩阵：AstrBot **4.29.3**（验证同步回退路径）与 **4.30.2**（验证后台观看/编程式唤醒路径），两个版本都会运行 `tests/test_offline.py` 与 `tests/test_trigger.py`。
 
 `phase0/` 下有 B 站接口/截帧/视觉的独立验证脚本与 `REPORT.md`。
 

@@ -5,12 +5,12 @@ desc: >-
   让主模型通过子代理“看” B 站内容与聊天视频文件：子代理在隔离上下文里读取
   字幕/简介/评论，或看内嵌字幕 OCR / ASR 与关键画面，整理成客观笔记，主模型
   拿笔记后用自己的判断和语气回复。支持视频信息、播放数据、字幕、评论、UP 主页、
-  热点选帧、卡片转链、追问、按时间点截图、等待提示、笔记缓存；收到 B站链接或
+  热点选帧、卡片转链、追问、按时间点截图、后台观看唤醒、笔记缓存；收到 B站链接或
   视频文件时只给模型一条提示，由模型自主调用 bilibili_watch / bilibili_video，
   不强制观看；支持私聊直接发送或群聊引用的视频文件分析（无 B站字幕/评论/简介，
   文字证据来自内嵌字幕 OCR 与 ASR）；无官方字幕时可选用 AstrBot 已配置的
   STT Provider 做音频转录；可选增强模式用变化选帧 + 16:9 DP 拼图。
-version: 1.0.0
+version: 1.1.0
 author: AcceleratorYue
 repo: https://github.com/AcceleratorYue/astrbot_plugin_bilibili_eyes
 social_link: https://github.com/AcceleratorYue

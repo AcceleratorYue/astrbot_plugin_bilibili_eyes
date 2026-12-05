@@ -1,0 +1,525 @@
+"""后台观看调度：把“看视频”从主模型链路解耦。
+
+主模型调用 ``bilibili_watch`` / ``bilibili_video`` 或用户发送 ``/看视频`` 时，
+插件只登记任务并立即返回；真正的取流 / OCR / ASR / 子代理笔记在后台执行。
+完成后通过 AstrBot 的 ``AgentWakeupEvent`` 唤醒同一会话的主模型，把观看结果
+和触发时的聊天上下文一起回传，让主模型继续用自己的身份回复，而不是在工具
+调用里阻塞等待。
+
+设计要点：
+- 并发上限 ``background_max_concurrency``（默认 2）；忙碌时可拒绝或排队；
+- 后台任务不占用 AstrBot 本地工具 300s 超时，只保留较长的兜底超时；
+- 心跳可选：只写日志，或按模板向会话发送“还在看”提示；
+- 唤醒失败/平台不可用时退回“直接发一条说明”，不会丢任务结果。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+import uuid
+from dataclasses import dataclass, field
+from typing import Any, Awaitable, Callable
+
+from astrbot.api import logger
+
+try:  # AstrBot >= 4.29 的编程式唤醒 API
+    from astrbot.core.platform.agent_wakeup_event import AgentWakeupEvent
+    from astrbot.core.platform.message_session import MessageSession
+except Exception:  # pragma: no cover - 旧版 AstrBot 退回同步执行
+    AgentWakeupEvent = None  # type: ignore[assignment]
+    MessageSession = None  # type: ignore[assignment]
+
+try:
+    from astrbot.core.message.components import Plain
+    from astrbot.core.message.message_event_result import MessageChain
+except Exception:  # pragma: no cover
+    Plain = None  # type: ignore[assignment]
+    MessageChain = None  # type: ignore[assignment]
+
+LOG = "[B站之眼·后台]"
+WAKEUP_EXTRA_KEY = "_astrbot_bilibili_eyes_wakeup"
+
+
+@dataclass
+class WatchTask:
+    task_id: str
+    kind: str
+    label: str
+    event: Any
+    umo: str
+    session: Any
+    platform_meta: Any
+    context_text: str
+    payload: dict = field(default_factory=dict)
+    ignored: int = 0
+    created: float = field(default_factory=time.time)
+    status: str = "queued"  # queued / running / succeeded / failed / cancelled
+    stage: str = "排队中"
+    job: Any = None
+    started: float = 0.0
+    finished: float = 0.0
+    error: str = ""
+    runner: Callable[["WatchTask"], Awaitable[Any]] | None = None
+    build_success: Callable[["WatchTask", Any, str], str] | None = None
+    build_failure: Callable[["WatchTask", str], str] | None = None
+    on_success: Callable[[Any, str], Any] | None = None
+
+    def to_dict(self) -> dict:
+        return {
+            "task_id": self.task_id,
+            "kind": self.kind,
+            "label": self.label,
+            "umo": self.umo,
+            "status": self.status,
+            "stage": self.stage,
+            "created": self.created,
+            "started": self.started,
+            "finished": self.finished,
+            "error": self.error,
+        }
+
+
+class BackgroundWatchManager:
+    """有界并发 + 可选排队的后台观看任务管理器。"""
+
+    def __init__(self, plugin: Any):
+        self.plugin = plugin
+        self._tasks: dict[str, WatchTask] = {}
+        self._queue: asyncio.Queue[WatchTask | None] | None = None
+        self._workers: list[asyncio.Task] = []
+        self._running = 0
+        self._closed = False
+
+    # -- 配置/能力 -----------------------------------------------------
+
+    @staticmethod
+    def available() -> bool:
+        return AgentWakeupEvent is not None and MessageSession is not None
+
+    def _opt(self, key: str, default: Any = None) -> Any:
+        try:
+            return self.plugin._opt(key, default)
+        except Exception:
+            return default
+
+    def _int_opt(self, key: str, default: int = 0) -> int:
+        try:
+            return int(self._opt(key, default))
+        except Exception:
+            return default
+
+    def _bool_opt(self, key: str) -> bool:
+        try:
+            return self.plugin._bool_opt(key)
+        except Exception:
+            return False
+
+    def _str_opt(self, key: str, default: str = "") -> str:
+        value = self._opt(key, default)
+        return str(value if value is not None else default)
+
+    def enabled(self) -> bool:
+        if self._closed or not self.available():
+            return False
+        return self._bool_opt("background_enabled")
+
+    @property
+    def max_concurrency(self) -> int:
+        return max(1, self._int_opt("background_max_concurrency", 2))
+
+    def _busy_policy(self) -> str:
+        value = self._str_opt("background_busy_policy", "queue").strip().lower()
+        return value if value in ("queue", "reject") else "queue"
+
+    # -- 查询 ---------------------------------------------------------
+
+    def _active_tasks(self) -> list[WatchTask]:
+        return [
+            task
+            for task in self._tasks.values()
+            if task.status in ("queued", "running")
+        ]
+
+    def is_busy_for(self, umo: str) -> bool:
+        return any(
+            task.umo == umo and task.status in ("queued", "running")
+            for task in self._tasks.values()
+        )
+
+    def current_job(self, umo: str) -> Any:
+        """返回该会话最近一个后台任务的 Job（供帧/OCR 阶段更新使用）。"""
+
+        latest = None
+        for task in self._tasks.values():
+            if task.umo != umo or task.status not in ("queued", "running"):
+                continue
+            if latest is None or task.created >= latest.created:
+                latest = task
+        return latest.job if latest is not None else None
+
+    def snapshot(self) -> dict:
+        tasks = sorted(
+            self._tasks.values(), key=lambda item: item.created, reverse=True
+        )
+        return {
+            "running": self._running,
+            "queued": sum(1 for item in tasks if item.status == "queued"),
+            "max_concurrency": self.max_concurrency,
+            "busy_policy": self._busy_policy(),
+            "tasks": [item.to_dict() for item in tasks[:20]],
+        }
+
+    # -- 派发 ---------------------------------------------------------
+
+    async def dispatch(
+        self,
+        event: Any,
+        *,
+        kind: str,
+        label: str,
+        context_text: str,
+        payload: dict,
+        runner: Callable[[WatchTask], Awaitable[Any]],
+        build_success: Callable[[WatchTask, Any, str], str],
+        build_failure: Callable[[WatchTask, str], str],
+        on_success: Callable[[Any, str], Any] | None = None,
+        ignored: int = 0,
+    ) -> dict:
+        """登记一个后台观看任务。
+
+        Returns:
+            ``{"ok": True, "status": "started"/"queued", "task_id": ...}`` 或
+            ``{"ok": False, "reason": "unsupported"/"busy"/"queue_full"/"closed"}``。
+        """
+
+        if self._closed:
+            return {"ok": False, "reason": "closed"}
+        if not self.enabled():
+            return {"ok": False, "reason": "unsupported"}
+        try:
+            session = MessageSession.from_str(str(event.unified_msg_origin))
+            platform = self.plugin.context.get_platform_inst(session.platform_id)
+            platform_meta = platform.meta() if platform is not None else None
+        except Exception as exc:
+            logger.warning(f"{LOG} 无法解析会话/平台，退回同步模式：{exc}")
+            return {"ok": False, "reason": "unsupported"}
+        if platform_meta is None:
+            return {"ok": False, "reason": "unsupported"}
+
+        # 同一会话重复派发同一个视频时直接复用现有任务，避免浪费并发额度。
+        for existing in self._tasks.values():
+            if (
+                existing.umo == str(event.unified_msg_origin)
+                and existing.kind == kind
+                and existing.label == label
+                and existing.status in ("queued", "running")
+            ):
+                return {
+                    "ok": False,
+                    "reason": "duplicate",
+                    "task_id": existing.task_id,
+                    "status": existing.status,
+                }
+
+        running = self._running
+        queued = sum(
+            1 for item in self._tasks.values() if item.status == "queued"
+        )
+        in_flight = running + queued
+        policy = self._busy_policy()
+        if policy == "reject" and in_flight >= self.max_concurrency:
+            return {
+                "ok": False,
+                "reason": "busy",
+                "running": running,
+                "queued": queued,
+                "max_concurrency": self.max_concurrency,
+            }
+        queue_limit = max(0, self._int_opt("background_queue_limit", 8))
+        if policy == "queue" and in_flight >= self.max_concurrency + queue_limit:
+            return {
+                "ok": False,
+                "reason": "queue_full",
+                "running": running,
+                "queued": queued,
+                "queue_limit": queue_limit,
+            }
+
+        task = WatchTask(
+            task_id=uuid.uuid4().hex[:10],
+            kind=kind,
+            label=label,
+            event=event,
+            umo=str(event.unified_msg_origin),
+            session=session,
+            platform_meta=platform_meta,
+            context_text=context_text,
+            payload=payload,
+            ignored=ignored,
+            status="queued",
+            runner=runner,
+            build_success=build_success,
+            build_failure=build_failure,
+            on_success=on_success,
+        )
+        task.job = self._new_job()
+        self._prune_tasks()
+        self._tasks[task.task_id] = task
+        self._ensure_workers()
+        assert self._queue is not None
+        await self._queue.put(task)
+        queue_position = max(1, in_flight - self.max_concurrency + 1)
+        status = "started" if in_flight < self.max_concurrency else "queued"
+        logger.info(
+            f"{LOG} 派发 {task.kind} 任务 {task.task_id}：{task.label} "
+            f"status={status} running={running} queued={queued} "
+            f"max={self.max_concurrency}"
+        )
+        return {
+            "ok": True,
+            "task_id": task.task_id,
+            "status": status,
+            "position": queue_position,
+            "running": running,
+            "queued": queued,
+        }
+
+    def _new_job(self) -> Any:
+        factory = getattr(self.plugin, "_new_background_job", None)
+        if callable(factory):
+            try:
+                return factory()
+            except Exception:
+                pass
+        return None
+
+    def _ensure_workers(self) -> None:
+        if self._queue is None:
+            self._queue = asyncio.Queue()
+        while len(self._workers) < self.max_concurrency:
+            self._workers.append(
+                asyncio.create_task(self._worker(), name="bili-eyes-watch-worker")
+            )
+
+    async def _worker(self) -> None:
+        assert self._queue is not None
+        while True:
+            task = await self._queue.get()
+            try:
+                if task is None:
+                    return
+                self._running += 1
+                try:
+                    await self._execute(task)
+                finally:
+                    self._running -= 1
+            finally:
+                self._queue.task_done()
+
+    # -- 执行/唤醒 -----------------------------------------------------
+
+    async def _execute(self, task: WatchTask) -> None:
+        if self._closed:
+            task.status = "cancelled"
+            return
+        runner = task.runner
+        if runner is None:
+            task.status = "failed"
+            task.error = "runner_missing"
+            return
+        task.status = "running"
+        task.started = time.monotonic()
+        task.stage = "开始观看"
+        heartbeat = asyncio.create_task(
+            self._heartbeat(task), name=f"bili-eyes-heartbeat-{task.task_id}"
+        )
+        timeout = max(0, self._int_opt("background_timeout_seconds", 3600))
+        try:
+            if timeout > 0:
+                material, digest = await asyncio.wait_for(runner(task), timeout)
+            else:
+                material, digest = await runner(task)
+        except asyncio.TimeoutError:
+            task.status = "failed"
+            task.error = "timeout"
+            await self._finish_failure(task, "timeout")
+        except asyncio.CancelledError:
+            task.status = "cancelled"
+            task.finished = time.time()
+            raise
+        except Exception as exc:
+            logger.exception(f"{LOG} 后台任务 {task.task_id} 异常")
+            task.status = "failed"
+            task.error = type(exc).__name__
+            reason = getattr(exc, "reason", "") or "network"
+            await self._finish_failure(task, str(reason))
+        else:
+            task.finished = time.time()
+            if not digest:
+                task.status = "failed"
+                task.error = "subagent_failed"
+                await self._finish_failure(task, "subagent_failed")
+            else:
+                task.status = "succeeded"
+                if task.on_success is not None:
+                    try:
+                        result = task.on_success(material, digest)
+                        if asyncio.iscoroutine(result):
+                            await result
+                    except Exception:
+                        logger.exception(f"{LOG} 后台任务结果登记失败")
+                prompt = (
+                    task.build_success(task, material, digest)
+                    if task.build_success
+                    else str(digest)
+                )
+                await self._wake(task, prompt, ok=True)
+                logger.info(f"{LOG} 后台任务完成 {task.task_id}：{task.label}")
+        finally:
+            heartbeat.cancel()
+            try:
+                await heartbeat
+            except (asyncio.CancelledError, Exception):
+                pass
+            task.finished = task.finished or time.time()
+
+    async def _finish_failure(self, task: WatchTask, reason: str) -> None:
+        prompt = (
+            task.build_failure(task, reason)
+            if task.build_failure
+            else f"观看任务失败：{reason}"
+        )
+        await self._wake(task, prompt, ok=False)
+        logger.info(
+            f"{LOG} 后台任务失败 {task.task_id}：{task.label} reason={reason}"
+        )
+
+    async def _heartbeat(self, task: WatchTask) -> None:
+        interval = max(0, self._int_opt("background_heartbeat_seconds", 300))
+        if interval <= 0:
+            return
+        notice = self._bool_opt("background_heartbeat_notice")
+        template = self._str_opt(
+            "background_notice_template", "还在看…已经看了 {elapsed}（{stage}）"
+        )
+        last = time.monotonic()
+        while task.status == "running":
+            await asyncio.sleep(min(30.0, max(5.0, interval)))
+            if task.status != "running":
+                return
+            now = time.monotonic()
+            if now - last < interval:
+                continue
+            last = now
+            elapsed = _fmt_elapsed(now - task.started)
+            stage = str(task.stage or "处理中")
+            logger.info(
+                f"{LOG} 心跳 {task.task_id}：{task.label} "
+                f"stage={stage} elapsed={elapsed}"
+            )
+            if not notice or MessageChain is None or Plain is None:
+                continue
+            text = (
+                template.replace("{elapsed}", elapsed)
+                .replace("{stage}", stage)
+                .replace("{title}", str(task.payload.get("title") or task.label))
+                .replace("{bv}", str(task.payload.get("bvid") or ""))
+            )
+            try:
+                await self.plugin.context.send_message(
+                    task.session, MessageChain([Plain(text)])
+                )
+            except Exception as exc:
+                logger.warning(f"{LOG} 心跳提示发送失败：{exc}")
+
+    async def _wake(self, task: WatchTask, prompt: str, *, ok: bool) -> bool:
+        text = str(prompt or "").strip()
+        if not text:
+            return False
+        source_event = task.event
+        try:
+            message_obj = getattr(source_event, "message_obj", None)
+            if message_obj is None or not hasattr(message_obj, "sender"):
+                source_event = None
+        except Exception:
+            source_event = None
+        try:
+            event = AgentWakeupEvent(
+                context=self.plugin.context,
+                session=task.session,
+                platform_meta=task.platform_meta,
+                prompt=text,
+                source="plugin",
+                source_id="astrbot_plugin_bilibili_eyes",
+                source_event=source_event,
+            )
+            event.set_extra(
+                WAKEUP_EXTRA_KEY,
+                {
+                    "task_id": task.task_id,
+                    "kind": task.kind,
+                    "status": task.status,
+                    "ok": bool(ok),
+                },
+            )
+            await self.plugin.context.get_event_queue().put(event)
+            logger.info(
+                f"{LOG} 唤醒主模型：task={task.task_id} umo={task.umo} ok={ok}"
+            )
+            return True
+        except Exception:
+            logger.exception(f"{LOG} 唤醒主模型失败：task={task.task_id}")
+        if MessageChain is None or Plain is None:
+            return False
+        fallback = (
+            "视频看完了，但这次结果没能自动接回对话；可以再问我一次。"
+            if ok
+            else "这次视频没看成，稍后再试一次吧。"
+        )
+        try:
+            await self.plugin.context.send_message(
+                task.session, MessageChain([Plain(fallback)])
+            )
+        except Exception:
+            logger.warning(f"{LOG} 兜底说明发送失败：task={task.task_id}")
+        return False
+
+    def _prune_tasks(self, keep: int = 60, max_age_seconds: int = 3600) -> None:
+        now = time.time()
+        for task_id, task in list(self._tasks.items()):
+            if task.status in ("queued", "running"):
+                continue
+            if now - (task.finished or task.created) > max_age_seconds:
+                self._tasks.pop(task_id, None)
+        if len(self._tasks) > keep:
+            finished = sorted(
+                (item for item in self._tasks.values() if item.status
+                 not in ("queued", "running")),
+                key=lambda item: item.created,
+            )
+            for task in finished[: max(0, len(self._tasks) - keep)]:
+                self._tasks.pop(task.task_id, None)
+
+    # -- 关闭 ---------------------------------------------------------
+
+    async def close(self) -> None:
+        self._closed = True
+        workers = list(self._workers)
+        self._workers.clear()
+        for worker in workers:
+            worker.cancel()
+        if workers:
+            await asyncio.gather(*workers, return_exceptions=True)
+        self._tasks.clear()
+
+
+def _fmt_elapsed(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return f"{seconds} 秒"
+    minutes, sec = divmod(seconds, 60)
+    return f"{minutes} 分 {sec} 秒"
+
+
+__all__ = ["BackgroundWatchManager", "WatchTask", "WAKEUP_EXTRA_KEY"]

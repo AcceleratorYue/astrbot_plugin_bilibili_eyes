@@ -1777,6 +1777,340 @@ def test_local_video_ffmpeg_pipeline() -> None:
     print("✅ 聊天视频：本地 ffmpeg 探测/抽帧/抽音频/落盘去重/过期清理")
 
 
+def _make_background_plugin(results=None):
+    import main as plugin_main
+
+    plugin = object.__new__(plugin_main.BilibiliEyesPlugin)
+    plugin._config = {**plugin_main.DEFAULT_OPTIONS}
+    plugin._quota = {}
+    plugin._pending = {}
+    plugin._active = {}
+    plugin._session_materials = {}
+    plugin._sessdata_warned = set()
+    plugin._credentials = SimpleNamespace(get_sessdata=lambda: "")
+    plugin.context = SimpleNamespace()
+
+    class FakeWatchers:
+        def __init__(self):
+            self.enabled_flag = True
+            self.calls = []
+            self.results = list(results or [])
+
+        def enabled(self):
+            return self.enabled_flag
+
+        async def dispatch(self, event, **kwargs):
+            self.calls.append({"event": event, **kwargs})
+            if self.results:
+                return self.results.pop(0)
+            return {"ok": True, "status": "started", "task_id": "fake"}
+
+        def current_job(self, umo):
+            return None
+
+        def is_busy_for(self, umo):
+            return False
+
+        def snapshot(self):
+            return {}
+
+        async def close(self):
+            return None
+
+    plugin._watchers = FakeWatchers()
+    return plugin
+
+
+class _BackgroundEvent:
+    def __init__(self, text="看视频 BV1AHnB6NEhM"):
+        self.message_str = text
+        self.unified_msg_origin = "test:GroupMessage:background"
+        self.message_obj = SimpleNamespace(message_id="background-message")
+        self.sent = []
+        self.call_llm = False
+        self.extras = {}
+
+    def get_group_id(self):
+        return ""
+
+    def get_sender_id(self):
+        return "u-background"
+
+    def get_extra(self, key, default=None):
+        return self.extras.get(key, default)
+
+    def set_extra(self, key, value):
+        self.extras[key] = value
+
+    def should_call_llm(self, value):
+        self.call_llm = value
+
+    def plain_result(self, text):
+        self.sent.append(text)
+        return text
+
+
+def test_background_command_dispatch() -> None:
+    import main as plugin_main
+
+    plugin = _make_background_plugin(
+        [{"ok": True, "status": "started", "task_id": "t1"}]
+    )
+    event = _BackgroundEvent("看视频 BV1AHnB6NEhM")
+
+    async def run():
+        async for _ in plugin.cmd_watch(event):
+            pass
+
+    asyncio.run(run())
+    assert plugin._watchers.calls, "命令应派发后台任务"
+    call = plugin._watchers.calls[0]
+    assert call["kind"] == "video" and call["payload"]["ref"] == "BV1AHnB6NEhM"
+    assert event.call_llm is True
+    assert any("去看" in text or "稍等" in text for text in event.sent), event.sent
+    assert not plugin._pending, "后台模式下不再登记同步 pending"
+    assert plugin._quota, "派发成功应消耗每日额度"
+    print("✅ 后台观看：/看视频 派发 + 立即 ack + 不登记 pending")
+
+    # 重复派发：不消耗额度，提示已在后台看
+    dup_plugin = _make_background_plugin(
+        [{"ok": False, "reason": "duplicate", "task_id": "t1"}]
+    )
+    dup_event = _BackgroundEvent("看视频 BV1AHnB6NEhM")
+    asyncio.run(_run_command(dup_plugin, dup_event))
+    assert any("已经在后台看" in text for text in dup_event.sent), dup_event.sent
+    assert not dup_plugin._quota
+
+    # 并发满：给出可读提示，不登记 pending
+    busy_plugin = _make_background_plugin(
+        [
+            {
+                "ok": False,
+                "reason": "busy",
+                "running": 2,
+                "max_concurrency": 2,
+            }
+        ]
+    )
+    busy_event = _BackgroundEvent("看视频 BV1AHnB6NEhM")
+    asyncio.run(_run_command(busy_plugin, busy_event))
+    assert any("2/2" in text for text in busy_event.sent), busy_event.sent
+    assert not busy_plugin._pending
+    print("✅ 后台观看：重复/并发满 提示且不重复计数")
+
+
+async def _run_command(plugin, event):
+    async for _ in plugin.cmd_watch(event):
+        pass
+
+
+def test_background_manager_queue_and_wake() -> None:
+    import eyes_background as background
+    from astrbot.core.platform.platform_metadata import PlatformMetadata
+
+    if not background.BackgroundWatchManager.available():
+        print("⏭ 当前 AstrBot 没有编程式唤醒 API，跳过后台 manager 测试")
+        return
+
+    class FakePlatform:
+        def meta(self):
+            return PlatformMetadata(
+                name="aiocqhttp", id="aiocqhttp", description="fake"
+            )
+
+    class FakeContext:
+        def __init__(self):
+            self.queue = asyncio.Queue()
+            self.sent = []
+            self.conversation_manager = None
+
+        def get_platform_inst(self, platform_id):
+            return FakePlatform() if platform_id == "aiocqhttp" else None
+
+        def get_event_queue(self):
+            return self.queue
+
+        async def send_message(self, session, chain):
+            self.sent.append(chain)
+            return True
+
+    class FakePlugin:
+        def __init__(self):
+            self.context = FakeContext()
+            self.config = {
+                "background_max_concurrency": 1,
+                "background_busy_policy": "queue",
+                "background_queue_limit": 1,
+                "background_timeout_seconds": 30,
+                "background_heartbeat_seconds": 0,
+            }
+
+        def _opt(self, key, default=None):
+            return self.config.get(key, default)
+
+        def _bool_opt(self, key):
+            return bool(self.config.get(key, True))
+
+        def _int_opt(self, key, default=0):
+            return int(self.config.get(key, default))
+
+        def _new_background_job(self):
+            return SimpleNamespace(stage="排队中", started=0.0)
+
+    class FakeEvent:
+        unified_msg_origin = "aiocqhttp:FriendMessage:123"
+        message_str = "看看 BV1TEST"
+        message_obj = SimpleNamespace(message_id="m1")
+
+        def get_extra(self, key, default=None):
+            return default
+
+    async def runner(task):
+        await asyncio.sleep(0.05)
+        return SimpleNamespace(video=SimpleNamespace(title="测试")), "DIGEST"
+
+    async def run():
+        plugin = FakePlugin()
+        manager = background.BackgroundWatchManager(plugin)
+        first = await manager.dispatch(
+            FakeEvent(),
+            kind="video",
+            label="BV1TEST",
+            context_text="触发前的聊天上下文",
+            payload={},
+            runner=runner,
+            build_success=lambda task, _material, digest: (
+                f"SUCCESS {digest} ctx={task.context_text}"
+            ),
+            build_failure=lambda task, reason: f"FAIL {reason}",
+        )
+        assert first["ok"] and first["status"] == "started", first
+        duplicate = await manager.dispatch(
+            FakeEvent(),
+            kind="video",
+            label="BV1TEST",
+            context_text="触发前的聊天上下文",
+            payload={},
+            runner=runner,
+            build_success=lambda task, _material, digest: "SUCCESS",
+            build_failure=lambda task, reason: "FAIL",
+        )
+        assert duplicate["reason"] == "duplicate", duplicate
+        second = await manager.dispatch(
+            FakeEvent(),
+            kind="video",
+            label="BV1TEST2",
+            context_text="ctx2",
+            payload={},
+            runner=runner,
+            build_success=lambda task, _material, digest: "SUCCESS",
+            build_failure=lambda task, reason: "FAIL",
+        )
+        assert second["ok"] and second["status"] == "queued", second
+        third = await manager.dispatch(
+            FakeEvent(),
+            kind="video",
+            label="BV1TEST3",
+            context_text="ctx3",
+            payload={},
+            runner=runner,
+            build_success=lambda task, _material, digest: "SUCCESS",
+            build_failure=lambda task, reason: "FAIL",
+        )
+        assert third["reason"] == "queue_full", third
+        for _ in range(60):
+            if plugin.context.queue.qsize() >= 2:
+                break
+            await asyncio.sleep(0.05)
+        assert plugin.context.queue.qsize() == 2, plugin.context.queue.qsize()
+        wake = plugin.context.queue.get_nowait()
+        assert "SUCCESS DIGEST" in wake.message_str
+        assert "触发前的聊天上下文" in wake.message_str
+        assert wake.get_extra(background.WAKEUP_EXTRA_KEY)
+        assert getattr(wake, "event_kind", "") == "agent_wakeup"
+        snapshot = manager.snapshot()
+        assert snapshot["max_concurrency"] == 1
+        assert snapshot["running"] == 0
+        await manager.close()
+
+    asyncio.run(run())
+    print("✅ 后台观看：并发/排队/去重/过期唤醒事件与上下文")
+
+
+def test_background_prompts_and_wakeup_guard() -> None:
+    import eyes_background as background
+    import main as plugin_main
+
+    plugin = _make_background_plugin()
+    task = SimpleNamespace(context_text="用户: 帮我看看这个视频\n你: 好", ignored=1)
+    success = plugin._watch_success_prompt(
+        task, None, sa.format_note_bundle("核心观察", "其他观察")
+    )
+    assert "核心观察" in success
+    assert "<trigger_context>" in success
+    assert "用户: 帮我看看这个视频" in success
+    assert "不要提「子代理」「后台任务」「工具」「系统」" in success
+    failure = plugin._watch_failure_prompt(task, "timeout")
+    assert "读取超时" in failure and "用户: 帮我看看这个视频" in failure
+    assert "不要编造视频内容" in failure
+    print("✅ 后台观看：成功/失败唤醒提示包含触发上下文")
+
+    # 唤醒事件不能被链接提示/追问摘要二次污染
+    guard_event = _BackgroundEvent("系统提醒：观看结果")
+    guard_event.set_extra(background.WAKEUP_EXTRA_KEY, {"task_id": "t"})
+    req = SimpleNamespace(prompt="系统提醒：观看结果", extra_user_content_parts=[])
+    guard_plugin = _make_background_plugin()
+    guard_plugin._session_materials[guard_event.unified_msg_origin] = {
+        "kind": "video",
+        "digest": "旧摘要",
+        "created": time.time(),
+    }
+    asyncio.run(guard_plugin.on_llm_request(guard_event, req))
+    assert not req.extra_user_content_parts
+    print("✅ 后台观看：唤醒事件跳过链接提示/追问注入")
+
+
+def test_digest_background_budget() -> None:
+    import main as plugin_main
+
+    plugin = object.__new__(plugin_main.BilibiliEyesPlugin)
+    plugin._config = {
+        **plugin_main.DEFAULT_OPTIONS,
+        "video_mode": "normal",
+        "subagent_timeout": 180,
+        "subagent_retries": 1,
+    }
+    plugin._cache = None
+    plugin.context = SimpleNamespace()
+    plugin._vision = lambda event: ("test-provider", False)
+    video = bc.VideoInfo(
+        bvid="BV1bg", aid=1, cid=2, page=1, page_count=1,
+        title="后台预算测试", up_name="UP", up_uid=1, duration=10, desc="",
+    )
+    material = bc.Material(video=video)
+    job = plugin_main.Job(
+        started=time.monotonic() - 2000,
+        stage="后台观看",
+        bvid="BV1bg",
+        background=True,
+    )
+    captured = {}
+
+    async def fake_run_digest(context, provider_id, mat, **kwargs):
+        captured["timeout"] = kwargs.get("timeout")
+        return sa.format_note_bundle("核心内容", "其他内容")
+
+    original = plugin_main.sa.run_digest
+    plugin_main.sa.run_digest = fake_run_digest
+    try:
+        digest = asyncio.run(plugin._digest(material, SimpleNamespace(), job))
+    finally:
+        plugin_main.sa.run_digest = original
+    assert digest and "核心内容" in digest
+    assert captured["timeout"] == 180, captured["timeout"]
+    print("✅ 后台观看：子代理超时不再被 300s 工具预算压缩")
+
+
 def test_schema() -> None:
     grouped = json.loads(
         (PLUGIN_DIR / "_conf_schema.json").read_text(encoding="utf-8")
@@ -1802,7 +2136,10 @@ def test_schema() -> None:
         "frames_per_sheet",
         "digest_max_chars",
         "digest_other_max_chars",
-        "wait_notice_template",
+        "background_timeout_seconds",
+        "background_max_concurrency",
+        "background_busy_policy",
+        "background_queue_limit",
         "cache_ttl_hours",
         "audio_transcription_enabled",
         "audio_transcription_mode",
@@ -1838,6 +2175,17 @@ def test_schema() -> None:
     assert schema["local_video_enabled"]["default"] is True
     assert schema["local_video_max_mb"]["default"] == 300
     assert schema["local_video_keep_hours"]["default"] == 24
+    assert "waiting" not in grouped
+    assert "background" in grouped
+    assert schema["background_enabled"]["default"] is True
+    assert schema["background_max_concurrency"]["default"] == 2
+    assert schema["background_busy_policy"]["default"] == "queue"
+    assert schema["background_queue_limit"]["default"] == 8
+    assert schema["background_timeout_seconds"]["default"] == 3600
+    assert "prepare_timeout_video" not in schema
+    assert schema["subagent_timeout"]["default"] == 300
+    assert schema["enhanced_subagent_timeout"]["default"] == 600
+    assert schema["extreme_subagent_timeout"]["default"] == 600
     assert schema["audio_transcription_mode"]["default"] == "no_subtitle"
     assert schema["audio_transcription_chunk_seconds"]["default"] == 300
     assert schema["enhanced_mode"]["default"] is False
@@ -1857,7 +2205,7 @@ def test_schema() -> None:
     meta = (PLUGIN_DIR / "metadata.yaml").read_text(encoding="utf-8")
     assert "name: astrbot_plugin_bilibili_eyes" in meta
     assert "display_name: B站之眼" in meta
-    assert "version: 1.0.0" in meta
+    assert "version: 1.1.0" in meta
     print("✅ 配置 schema / metadata")
 
 
@@ -1927,6 +2275,10 @@ def main() -> int:
     test_trigger_hint_and_quoted_links()
     test_local_video_hint_and_prompt()
     test_local_video_ffmpeg_pipeline()
+    test_background_command_dispatch()
+    test_background_manager_queue_and_wake()
+    test_background_prompts_and_wakeup_guard()
+    test_digest_background_budget()
     test_auth_and_settings_spec()
     test_schema()
     print("\n全部离线测试通过")

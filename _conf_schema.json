@@ -312,8 +312,8 @@
       "enhanced_subagent_timeout": {
         "description": "增强模式子代理超时（秒）",
         "type": "int",
-        "hint": "默认 300；仅增强模式生效",
-        "default": 300
+        "hint": "默认 600；后台观看与主链路解耦后可以放宽",
+        "default": 600
       },
       "enhanced_fallback_to_normal": {
         "description": "增强失败回退普通模式",
@@ -395,7 +395,8 @@
       "extreme_subagent_timeout": {
         "description": "极致子代理超时秒",
         "type": "int",
-        "default": 300
+        "hint": "后台观看与主链路解耦后可以放宽，默认 600",
+        "default": 600
       },
       "extreme_fallback_to_enhanced": {
         "description": "极致取帧失败回退增强",
@@ -689,8 +690,8 @@
       "subagent_timeout": {
         "description": "子代理超时（秒）",
         "type": "int",
-        "hint": "单次 llm_generate 超时",
-        "default": 180
+        "hint": "单次 llm_generate 超时；后台观看不再受 300s 工具上限挤压，默认 300",
+        "default": 300
       },
       "subagent_retries": {
         "description": "子代理重试次数",
@@ -709,12 +710,6 @@
         "type": "int",
         "hint": "抓取/截帧/子代理准备使用插件自己的线程池，默认 4，避免和其他插件抢默认线程池",
         "default": 4
-      },
-      "prepare_timeout_video": {
-        "description": "视频准备超时（秒）",
-        "type": "int",
-        "hint": "抓取+截帧+子代理的总超时，默认 240",
-        "default": 240
       },
       "prepare_timeout_up": {
         "description": "UP 准备超时（秒）",
@@ -759,55 +754,59 @@
       }
     }
   },
-  "waiting": {
-    "description": "等待与反馈",
+  "background": {
+    "description": "后台观看",
     "type": "object",
-    "hint": "等待提示、放行指令、冷却与拦截。",
+    "hint": "看视频改为后台子智能体执行：派发后主模型可以继续聊天，结果完成后再唤醒主模型；不再阻塞/拦截消息。",
     "items": {
-      "wait_notice_enabled": {
-        "description": "等待提示",
+      "background_enabled": {
+        "description": "启用后台观看",
         "type": "bool",
-        "hint": "观看期间再次唤醒时发送预制消息，不触发主模型",
+        "hint": "需要 AstrBot 4.30+；关闭或旧版环境会退回同步观看（占用工具 300s 超时，且无法并行聊天）",
         "default": true
       },
-      "wait_notice_allow_commands": {
-        "description": "等待提示放行的核心指令",
-        "type": "list",
-        "hint": "只放行这些系统核心指令；其它指令/聊天/请求都会提示并拦截。默认 stop/reset/new/stats 等",
-        "items": {
-          "type": "string"
-        },
-        "default": [
-          "stop",
-          "reset",
-          "new",
-          "help",
-          "stats",
-          "sid",
-          "name",
-          "provider",
-          "dashboard_update",
-          "set",
-          "unset"
-        ]
+      "background_max_concurrency": {
+        "description": "后台观看并发上限",
+        "type": "int",
+        "hint": "默认 2；同时最多几个视频在后台分析",
+        "default": 2
       },
-      "wait_notice_template": {
-        "description": "等待提示模板",
+      "background_busy_policy": {
+        "description": "并发满时策略",
+        "type": "string",
+        "hint": "queue=排队等待（默认）；reject=直接拒收并让主模型告诉用户稍后再试",
+        "options": ["queue", "reject"],
+        "default": "queue"
+      },
+      "background_queue_limit": {
+        "description": "排队上限",
+        "type": "int",
+        "hint": "queue 模式下最多排几个；超过则拒收，默认 8",
+        "default": 8
+      },
+      "background_timeout_seconds": {
+        "description": "后台任务兜底超时（秒）",
+        "type": "int",
+        "hint": "默认 3600；超时后唤醒主模型说明没看成；0 = 不设兜底超时",
+        "default": 3600
+      },
+      "background_heartbeat_seconds": {
+        "description": "后台心跳间隔（秒）",
+        "type": "int",
+        "hint": "默认 300；每隔多久记录一次运行状态；0 = 关闭心跳",
+        "default": 300
+      },
+      "background_heartbeat_notice": {
+        "description": "心跳时向会话发提示",
+        "type": "bool",
+        "hint": "默认关闭（只写日志）；开启后会按模板发送“还在看”消息",
+        "default": false
+      },
+      "background_notice_template": {
+        "description": "后台心跳提示模板",
         "type": "text",
         "hint": "支持 {elapsed}/{stage}/{title}/{bv}",
-        "default": "还在看呢…已经看了 {elapsed}（{stage}），别催啦"
-      },
-      "wait_notice_cooldown_seconds": {
-        "description": "等待提示冷却（秒）",
-        "type": "int",
-        "hint": "同一会话提示间隔",
-        "default": 15
-      },
-      "wait_notice_stop_event": {
-        "description": "等待提示后拦截消息",
-        "type": "bool",
-        "hint": "开启后本次消息不再进入主模型",
-        "default": true
+        "default": "还在看…已经看了 {elapsed}（{stage}）"
       }
     }
   }

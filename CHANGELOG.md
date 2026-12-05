@@ -1,5 +1,45 @@
 # Changelog
 
+## 1.1.0 (2026-12-06)
+
+1.1.0：看视频改为“后台子智能体 + 完成后唤醒主模型”。主模型或 `/看视频` 派发任务后立即返回，观看期间可以继续聊天；完成后结果和触发时的聊天上下文一起回传给主模型。旧的阻塞观看与等待提示机制整体删除。
+
+### 后台观看
+- 新增 `eyes_background.py`（`BackgroundWatchManager`）：派发任务后立即返回，取流 / 字幕 / 内嵌字幕 OCR / ASR / 评论 / 弹幕 / 截帧 / 子代理笔记在后台独立链路执行，不再占用主模型请求；
+- 完成后通过 AstrBot 4.30+ 的 `AgentWakeupEvent` 把“观看结果 + 派发任务时的聊天上下文”作为新的主模型请求放回同一会话，主模型再以自己的身份和语气回复；
+- 唤醒 prompt 明确要求：不要提「子代理」「后台任务」「工具」「系统」、不要重复调用看视频工具、不要编造；若用户已转到别的话题，先自然回应视频结果，再接当前话题；
+- 派发时抓取同一会话最近的聊天记录和触发观看的消息（含引用文本）作为上下文，最多约 1500 字；唤醒事件会跳过链接提示/追问摘要注入，避免重复污染；
+- 并发上限 `background_max_concurrency`（默认 2）；忙碌策略 `background_busy_policy=queue`（默认，排队）/ `reject`（直接拒收并让主模型告诉用户稍后再试）；排队上限 `background_queue_limit`（默认 8，超过拒收）；同一会话重复派发同一个视频会去重并提示“已经在后台看/排队”；
+- 兜底超时 `background_timeout_seconds`（默认 3600，0 = 不设）；超时/失败同样唤醒主模型说明没看成，不编造内容；唤醒失败或平台不可用时退化为直接发一条说明，不丢任务结果；
+- 心跳 `background_heartbeat_seconds`（默认 300，0 = 关闭）默认只写日志；开启 `background_heartbeat_notice` 后按 `background_notice_template`（默认 `还在看…已经看了 {elapsed}（{stage}）`，支持 `{elapsed}`/`{stage}`/`{title}`/`{bv}`）向会话发送“还在看”提示；
+- 旧版 AstrBot（如 4.29.3）没有编程式唤醒 API 时自动退回旧的同步观看，不会崩；后台观看与编程式唤醒需要 AstrBot 4.30+。
+
+### 触发 / 命令
+- 主模型工具 `bilibili_watch` / `bilibili_video` 改为“派发即返回”，工具结果告知已派发/排队中/已在后台看/拒收，不再在工具调用里等待观看结果，也不再等 300 秒；
+- `/看视频` 改为“派发 + 立即回复开始提示（ack）”，不再登记同步 pending；`/看主页` 仍是快速同步查询；
+- 自然语言消息里的链接/引用链接/卡片/聊天视频文件仍然只注入“是否观看由模型自主决定”的提示，不强制触发；工具调用后改为异步派发；
+- 观看结果回来前，追问原文/截图的工具会提示该视频仍在后台观看，不重新抓取。
+
+### 配置变更
+- 删除旧配置组 `waiting` 及其全部配置：`wait_notice_enabled` / `wait_notice_allow_commands` / `wait_notice_template` / `wait_notice_cooldown_seconds` / `wait_notice_stop_event`；同步删除 `on_waiting` 事件处理器、观看期间的 `stop_event` 拦截和等待提示；
+- 删除 `prepare_timeout_video`；视频观看改由后台任务执行，整体由 `background_timeout_seconds` 兜底；
+- 新增配置组 `background`（WebUI 显示「后台观看」，替代原 `waiting` 组）：`background_enabled`（默认开，关闭退回同步观看）、`background_max_concurrency`（2）、`background_busy_policy`（queue）、`background_queue_limit`（8）、`background_timeout_seconds`（3600）、`background_heartbeat_seconds`（300）、`background_heartbeat_notice`（关）、`background_notice_template`；
+- 子代理超时默认值放开：`subagent_timeout` 180 → 300，`enhanced_subagent_timeout` 300 → 600，`extreme_subagent_timeout` 300 → 600；
+- 后台任务的 `_digest` / OCR 时间预算不再按 285 秒压缩；旧版 AstrBot 的同步回退路径仍保留压缩逻辑；
+- WebUI 设置板块数量仍为 11 个（`waiting` 组换成 `background` 组）。
+
+### 测试与 CI
+- 新增后台调度测试：并发/排队/去重、唤醒事件与触发上下文、命令派发 + 立即 ack、唤醒事件跳过链接提示、后台子代理超时不再被 300s 工具预算压缩；
+- `tests/test_trigger.py` 增加断言：源码不再有 `on_waiting` / `wait_notice`，且后台调度已接入；
+- 删除旧的等待提示测试文件 `tests/test_waiting.py`；
+- CI 改为双矩阵：AstrBot 4.29.3（验证同步回退路径）+ AstrBot 4.30.2（验证后台观看/编程式唤醒路径），并新增运行 `tests/test_trigger.py`。
+
+### 兼容性
+- 运行插件仍兼容 AstrBot `>=4.16,<5`；后台观看 + 编程式唤醒需要 AstrBot 4.30+；
+- 旧版 AstrBot 自动退回同步观看：不会崩，但观看会占满本地工具 300 秒超时，且观看期间无法继续聊天；
+- 配置页不再显示也不再读取旧 `waiting` 配置，`prepare_timeout_video` 不再生效；
+- 聊天视频文件、增强/极致模式、原文直读、WebUI 设置中心等 1.0.0 能力保持不变。
+
 ## 1.0.0 (2026-11-30)
 
 1.0.0：新增聊天视频文件分析（`bilibili_video`），并把自然语言链接触发改为“链接/视频提示 + 模型自主调用工具”。

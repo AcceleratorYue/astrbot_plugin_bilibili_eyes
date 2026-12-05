@@ -24,7 +24,7 @@ if str(PLUGIN_DIR) not in sys.path:
 
 # AstrBot 热重载通常只重新 import main，子模块会留在 sys.modules 里，
 # 导致代码更新后仍跑到旧的 eyes_client/eyes_subagent。这里先清掉再导入。
-for _module_name in ("eyes_wbi", "eyes_client", "eyes_subagent", "eyes_cache", "eyes_card", "eyes_audio", "eyes_clean", "eyes_enhanced", "eyes_extreme", "eyes_transcript", "eyes_auth", "plugin_api", "plugin_api.api", "plugin_api.settings_spec"):
+for _module_name in ("eyes_wbi", "eyes_client", "eyes_subagent", "eyes_cache", "eyes_card", "eyes_audio", "eyes_clean", "eyes_enhanced", "eyes_extreme", "eyes_transcript", "eyes_auth", "eyes_background", "plugin_api", "plugin_api.api", "plugin_api.settings_spec"):
     sys.modules.pop(_module_name, None)
 
 from astrbot.api import logger
@@ -40,6 +40,7 @@ except ImportError:  # 老版本 AstrBot 没有视频消息组件
         """兼容占位：旧版本不会产生聊天视频组件。"""
 
 import eyes_audio
+import eyes_background as bg
 import eyes_clean as ec
 import eyes_client as bc
 import eyes_enhanced as ee
@@ -111,7 +112,7 @@ DEFAULT_OPTIONS: dict = {
     "enhanced_sheet_width": 1280,
     "enhanced_digest_max_chars": 4500,
     "enhanced_other_max_chars": 1500,
-    "enhanced_subagent_timeout": 300,
+    "enhanced_subagent_timeout": 600,
     "enhanced_fallback_to_normal": True,
     "enhanced_frames_per_sheet": 6,
     "extreme_max_frames": 48,
@@ -124,13 +125,13 @@ DEFAULT_OPTIONS: dict = {
     "extreme_note_core_max": 9000,
     "extreme_note_other_min": 800,
     "extreme_note_other_max": 3500,
-    "extreme_subagent_timeout": 300,
+    "extreme_subagent_timeout": 600,
     "extreme_fallback_to_enhanced": True,
     "transcript_ttl_hours": 168,
     "transcript_max_entries": 200,
     "digest_max_chars": 2000,
     "digest_other_max_chars": 1000,
-    "subagent_timeout": 180,
+    "subagent_timeout": 300,
     "subagent_retries": 1,
     "audio_transcription_enabled": False,
     "audio_transcription_mode": "no_subtitle",
@@ -179,25 +180,15 @@ DEFAULT_OPTIONS: dict = {
     "ack_enabled": True,
     "ack_template_video": "我去看看这个视频，稍等…",
     "ack_template_up": "我去翻一下这个 UP 的主页，稍等～",
-    "prepare_timeout_video": 240,
     "prepare_timeout_up": 25,
-    "wait_notice_enabled": True,
-    "wait_notice_allow_commands": [
-        "stop",
-        "reset",
-        "new",
-        "help",
-        "stats",
-        "sid",
-        "name",
-        "provider",
-        "dashboard_update",
-        "set",
-        "unset",
-    ],
-    "wait_notice_template": "还在看呢…已经看了 {elapsed}（{stage}），别催啦",
-    "wait_notice_cooldown_seconds": 15,
-    "wait_notice_stop_event": True,
+    "background_enabled": True,
+    "background_max_concurrency": 2,
+    "background_busy_policy": "queue",
+    "background_queue_limit": 8,
+    "background_timeout_seconds": 3600,
+    "background_heartbeat_seconds": 300,
+    "background_heartbeat_notice": False,
+    "background_notice_template": "还在看…已经看了 {elapsed}（{stage}）",
     "max_frame_mb": 3,
     "frames_per_sheet": 6,
     "_grouped_config_migrated": False,
@@ -214,7 +205,7 @@ CONFIG_GROUP_ORDER = (
     "video_files",
     "prompts",
     "runtime",
-    "waiting",
+    "background",
 )
 
 CONFIG_GROUP_KEYS: dict[str, tuple[str, ...]] = {
@@ -338,7 +329,6 @@ CONFIG_GROUP_KEYS: dict[str, tuple[str, ...]] = {
         "subagent_retries",
         "concurrency_limit",
         "worker_threads",
-        "prepare_timeout_video",
         "prepare_timeout_up",
         "cache_enabled",
         "cache_ttl_hours",
@@ -347,12 +337,15 @@ CONFIG_GROUP_KEYS: dict[str, tuple[str, ...]] = {
         "transcript_max_entries",
         "_grouped_config_migrated",
     ),
-    "waiting": (
-        "wait_notice_enabled",
-        "wait_notice_allow_commands",
-        "wait_notice_template",
-        "wait_notice_cooldown_seconds",
-        "wait_notice_stop_event",
+    "background": (
+        "background_enabled",
+        "background_max_concurrency",
+        "background_busy_policy",
+        "background_queue_limit",
+        "background_timeout_seconds",
+        "background_heartbeat_seconds",
+        "background_heartbeat_notice",
+        "background_notice_template",
     ),
 }
 
@@ -371,6 +364,7 @@ class Job:
     bvid: str = ""
     title: str = ""
     up: bool = False
+    background: bool = False
 
 
 def _fmt_elapsed(seconds: float) -> str:
@@ -584,7 +578,6 @@ class BilibiliEyesPlugin(Star):
         super().__init__(context)
         self._config = config
         self._active: dict[str, Job] = {}
-        self._wait_at: dict[str, float] = {}
         self._quota: dict[str, tuple[str, int]] = {}
         self._semaphore = asyncio.Semaphore(self._int_opt("concurrency_limit", 2))
         self._executor = ThreadPoolExecutor(
@@ -599,6 +592,7 @@ class BilibiliEyesPlugin(Star):
         self._pending: dict[str, dict] = {}
         self._transcripts = None
         self._local_store_lock = threading.Lock()
+        self._watchers = bg.BackgroundWatchManager(self)
         self._credentials = auth.CredentialManager(self._data_dir())
         self._qr_login = auth.BiliQrLoginService(
             timeout=max(5, self._int_opt("request_timeout", 20))
@@ -606,7 +600,7 @@ class BilibiliEyesPlugin(Star):
         self.plugin_web_api = PluginWebApi(self)
         self._sessdata_warned: set[str] = set()
         self._account_cache: tuple[float, dict] | None = None
-        logger.info(f"{LOG} 插件 v1.0.0 已加载")
+        logger.info(f"{LOG} 插件 v1.1.0 已加载")
 
     async def initialize(self) -> None:
         self._migrate_grouped_config()
@@ -615,6 +609,10 @@ class BilibiliEyesPlugin(Star):
         self.plugin_web_api.register()
 
     async def terminate(self) -> None:
+        try:
+            await self._watchers.close()
+        except Exception as exc:
+            logger.warning(f"{LOG} 后台任务关闭失败：{exc}")
         try:
             self._executor.shutdown(wait=False, cancel_futures=True)
         except Exception:
@@ -822,26 +820,49 @@ class BilibiliEyesPlugin(Star):
         except Exception:
             return ""
 
-    def _quota_ok(self, event: AstrMessageEvent) -> bool:
+    def _quota_key(self, event: AstrMessageEvent) -> str | None:
+        """返回额度计数键；豁免/无效用户返回 None。"""
+
         quota = self._int_opt("user_daily_quota", 20)
         if quota <= 0:
-            return True
+            return None
         try:
             sender = str(event.get_sender_id() or "")
         except Exception:
             sender = ""
         if not sender:
-            return True
+            return None
         if self._bool_opt("quota_exempt_admins") and self._is_admin_event(event):
-            return True
+            return None
         if sender in {str(item) for item in self._list_opt("quota_exempt_users")}:
+            return None
+        return f"{time.strftime('%Y-%m-%d')}|{sender}"
+
+    def _quota_check(self, event: AstrMessageEvent) -> bool:
+        quota = self._int_opt("user_daily_quota", 20)
+        if quota <= 0:
             return True
-        today = time.strftime("%Y-%m-%d")
-        key = f"{today}|{sender}"
+        key = self._quota_key(event)
+        if key is None:
+            return True
+        used = self._quota.get(key, (key.split("|", 1)[0], 0))[1]
+        return used < quota
+
+    def _quota_consume(self, event: AstrMessageEvent) -> None:
+        quota = self._int_opt("user_daily_quota", 20)
+        if quota <= 0:
+            return
+        key = self._quota_key(event)
+        if key is None:
+            return
+        today = key.split("|", 1)[0]
         used = self._quota.get(key, (today, 0))[1]
-        if used >= quota:
-            return False
         self._quota[key] = (today, used + 1)
+
+    def _quota_ok(self, event: AstrMessageEvent) -> bool:
+        if not self._quota_check(event):
+            return False
+        self._quota_consume(event)
         return True
 
     def _vision(self, event: AstrMessageEvent) -> tuple[str | None, bool]:
@@ -866,96 +887,230 @@ class BilibiliEyesPlugin(Star):
     # 自然语言不再强制观看：链接/视频文件只作为提示注入，由模型自行决定
     # 是否调用 bilibili_watch / bilibili_video。指令触发仍然直接走插件管线。
 
-    def _matched_command_names(self, event) -> set[str]:
-        """当前消息匹配到的指令名（含别名），用于核心指令白名单。"""
+    # -- 后台观看 -----------------------------------------------------
 
-        names: set[str] = set()
-        text = (getattr(event, "message_str", "") or "").strip()
-        if text:
-            token = re.split(r"\s+", text, maxsplit=1)[0].lstrip("/").lower()
-            if token:
-                names.add(token)
-        for handler in event.get_extra("activated_handlers", []) or []:
-            for event_filter in getattr(handler, "event_filters", []) or []:
-                name = getattr(event_filter, "command_name", None)
-                if name:
-                    names.add(str(name).lstrip("/").lower())
-        return names
+    def _new_background_job(self) -> Job:
+        return Job(started=time.monotonic(), stage="排队中", background=True)
 
-    def _is_allowed_core_command(self, event) -> bool:
-        allowed = {
-            str(name).strip().lstrip("/").lower()
-            for name in self._list_opt("wait_notice_allow_commands")
-            if str(name).strip()
-        }
-        return bool(allowed & self._matched_command_names(event))
+    def _job_for_umo(self, umo: str) -> Job | None:
+        """当前会话正在使用的 Job：优先后台任务，其次同步指令任务。"""
 
-    async def _send_wait_notice(self, event, job: Job) -> bool:
-        template = str(self._opt("wait_notice_template") or "").strip()
-        if not template:
-            return False
-        text = (
-            template.replace("{elapsed}", _fmt_elapsed(time.monotonic() - job.started))
-            .replace("{stage}", job.stage or "处理中")
-            .replace("{title}", job.title or "")
-            .replace("{bv}", job.bvid or "")
-        )
+        watchers = getattr(self, "_watchers", None)
+        if watchers is not None:
+            job = watchers.current_job(umo)
+            if job is not None:
+                return job
+        return self._active.get(umo)
+
+    async def _capture_trigger_context(self, event) -> str:
+        """抓取派发任务时的聊天上下文，随观看结果一起回传给主模型。"""
+
+        parts: list[str] = []
         try:
-            await event.send(MessageChain([Plain(text)]))
-            return True
+            manager = getattr(self.context, "conversation_manager", None)
+            if manager is not None:
+                umo = event.unified_msg_origin
+                cid = await manager.get_curr_conversation_id(umo)
+                if cid:
+                    conversation = await manager.get_conversation(umo, cid)
+                    history = json.loads(
+                        getattr(conversation, "history", "") or "[]"
+                    )
+                    for item in history[-8:]:
+                        if not isinstance(item, dict):
+                            continue
+                        role = str(item.get("role") or "")
+                        content = item.get("content")
+                        if (
+                            role in ("user", "assistant")
+                            and isinstance(content, str)
+                            and content.strip()
+                        ):
+                            label = "用户" if role == "user" else "你"
+                            parts.append(f"{label}: {content.strip()[:300]}")
         except Exception as exc:
-            logger.warning(f"{LOG} 等待提示发送失败：{exc}")
-            return False
+            logger.info(f"{LOG} 读取触发上下文失败：{exc}")
+        current = str(getattr(event, "message_str", "") or "").strip()
+        quoted = " ".join(text for text, _sender in _reply_texts(event)).strip()
+        if quoted:
+            current = (current + "\n（引用消息）" + quoted).strip()
+        if current:
+            parts.append("用户（这次触发观看的消息）: " + current[:500])
+        return "\n".join(parts[-10:]).strip()[:1500]
 
-    @filter.event_message_type(filter.EventMessageType.ALL, priority=1001)
-    async def on_waiting(self, event: AstrMessageEvent):
-        if not self._bool_opt("wait_notice_enabled"):
-            return
-        umo = event.unified_msg_origin
-        job = self._active.get(umo)
-        if job is None:
-            return
-        if not getattr(event, "is_at_or_wake_command", False):
-            # 普通群聊不会触发本插件，但它会另起一次 LLM 请求，可能把正在
-            # 观看的任务打断/合并掉。观看期间直接静默拦下同会话普通消息。
-            event.stop_event()
-            return
-        # 只放行系统核心指令（/stop、/reset、/new、/stats 等白名单），
-        # 其它指令、普通聊天、别的 B 站请求都拦截，避免并发。
-        if self._is_allowed_core_command(event):
-            return
-        now = time.monotonic()
-        if now - self._wait_at.get(umo, 0) < self._int_opt("wait_notice_cooldown_seconds", 15):
-            if self._bool_opt("wait_notice_stop_event"):
-                event.stop_event()
-            return
-        self._wait_at[umo] = now
-        logger.info(f"{LOG} 等待提示：umo={umo} stage={job.stage}")
-        await self._send_wait_notice(event, job)
-        if self._bool_opt("wait_notice_stop_event"):
-            event.stop_event()
+    def _watch_context_block(self, context_text: str) -> str:
+        text = str(context_text or "").strip()
+        if not text:
+            return ""
+        return (
+            "<trigger_context>\n"
+            "你派发这次观看任务时的聊天上下文（可能已经过去一段时间；"
+            "回传结果时用户可能已经聊到别处）：\n"
+            + text
+            + "\n</trigger_context>"
+        )
 
-    async def _send_ack(self, event, pending: dict) -> None:
+    def _watch_success_prompt(self, task, material, digest: str) -> str:
+        guard = self._bool_opt("injection_guard")
+        template = str(self._opt("main_model_prompt_template") or "")
+        body = sa.build_main_model_prompt(
+            digest,
+            int(getattr(task, "ignored", 0) or 0),
+            guard=guard,
+            template=template,
+        )
+        header = (
+            "<system_reminder>\n"
+            "你之前派发的看视频任务已经在后台完成。下面是观看结果，以及你派发任务时的聊天上下文。\n"
+            "请直接结合上下文，用你原本的身份和语气继续回复用户；"
+            "如果用户已经转到别的话题，就先自然回应视频结果，再接当前话题。\n"
+            "不要提「子代理」「后台任务」「工具」「系统」，不要重新调用看视频工具，"
+            "也不要编造结果之外的内容。\n"
+            "</system_reminder>"
+        )
+        parts = [header, body]
+        context_block = self._watch_context_block(
+            str(getattr(task, "context_text", "") or "")
+        )
+        if context_block:
+            parts.append(context_block)
+        return "\n\n".join(parts)
+
+    def _watch_failure_prompt(self, task, reason: str) -> str:
+        template = str(self._opt("main_model_prompt_template") or "")
+        status = sa.failure_status(reason)
+        body = sa.build_main_model_prompt(
+            "（这次没有拿到足够内容）",
+            int(getattr(task, "ignored", 0) or 0),
+            status,
+            guard=self._bool_opt("injection_guard"),
+            template=template,
+        )
+        header = (
+            "<system_reminder>\n"
+            "你之前派发的看视频任务失败了。不要编造视频内容，"
+            "用你自己的话告诉用户没看成、可以稍后再试；"
+            "如果用户已经转到别的话题，就简短带过，不要反复解释。\n"
+            "不要提「子代理」「后台任务」「工具」「系统」。\n"
+            "</system_reminder>"
+        )
+        parts = [header, body]
+        context_block = self._watch_context_block(
+            str(getattr(task, "context_text", "") or "")
+        )
+        if context_block:
+            parts.append(context_block)
+        return "\n\n".join(parts)
+
+    async def _dispatch_background_watch(
+        self,
+        event,
+        *,
+        kind: str,
+        label: str,
+        payload: dict,
+        ignored: int = 0,
+    ) -> dict:
+        context_text = await self._capture_trigger_context(event)
+        return await self._watchers.dispatch(
+            event,
+            kind=kind,
+            label=label,
+            context_text=context_text,
+            payload=payload,
+            ignored=ignored,
+            runner=self._background_watch_runner,
+            build_success=self._watch_success_prompt,
+            build_failure=self._watch_failure_prompt,
+            on_success=lambda material, digest: self._remember_session_video(
+                event, material, digest
+            ),
+        )
+
+    async def _background_watch_runner(self, task):
+        job = task.job or self._new_background_job()
+        task.job = job
+        if task.kind == "local_video":
+            entry = task.payload.get("entry") or {}
+            return await self._collect_local_video_once(job, task.event, entry)
+        return await self._collect_video_once(
+            job,
+            task.event,
+            str(task.payload.get("ref") or ""),
+            task.payload.get("page"),
+        )
+
+    @staticmethod
+    def _dispatch_result_text(result: dict, what: str = "视频") -> str:
+        if result.get("status") == "queued":
+            ahead = max(0, int(result.get("position") or 1) - 1)
+            return (
+                f"已把{what}加入后台观看队列（前面还有 {ahead} 个任务）。"
+                "观看完成后结果会自动回传给你；现在先用你自己的话简短回应用户，"
+                "不要编造视频内容，也不要重复调用工具。"
+            )
+        return (
+            f"已把{what}交给后台子智能体观看，完成后结果会自动回传给你。"
+            "现在先用你自己的话简短回应用户（例如告诉对方你去看），"
+            "不要编造视频内容，也不要重复调用工具。"
+        )
+
+    @staticmethod
+    def _dispatch_duplicate_text(result: dict) -> str:
+        return (
+            "这个视频已经在后台观看/排队了，结果完成后会自动回传给你。"
+            "现在先用你自己的话简短回应用户，不要重复调用工具，也不要编造内容。"
+        )
+
+    @staticmethod
+    def _dispatch_busy_text(result: dict, what: str = "视频") -> str:
+        if result.get("reason") == "queue_full":
+            return (
+                f"后台观看队列已满（上限 {result.get('queue_limit')} 个），"
+                "这次先不安排观看。告诉用户稍后再试，不要编造内容。"
+            )
+        if result.get("reason") == "closed":
+            return "插件正在重载，这次先不安排观看；告诉用户稍后再试。"
+        return (
+            f"当前同时观看的{what}已达上限"
+            f"（{result.get('running')}/{result.get('max_concurrency')} 个），"
+            "这次先不安排观看。告诉用户稍后再试，不要编造内容。"
+        )
+
+    def _background_waiting_hint(self, event) -> str:
+        try:
+            watchers = getattr(self, "_watchers", None)
+            busy = bool(watchers and watchers.is_busy_for(event.unified_msg_origin))
+        except Exception:
+            busy = False
+        if not busy:
+            return ""
+        return "这个视频还在后台观看中，等结果回来后再追问原文/截图。"
+
+    def _ack_text(self, kind: str, umo: str = "") -> str:
         if not self._bool_opt("ack_enabled"):
-            return
-        if pending.get("kind") == "up":
+            return ""
+        if kind == "up":
             template = str(self._opt("ack_template_up") or "").strip()
         else:
             template = str(self._opt("ack_template_video") or "").strip()
         if not template:
-            return
-        umo = event.unified_msg_origin
+            return ""
         if (
             not self._credentials.get_sessdata()
             and not str(self._opt("sessdata") or "").strip()
             and umo not in self._sessdata_warned
         ):
             self._sessdata_warned.add(umo)
-            template += (
-                "\n（未配置 SESSDATA：字幕、评论和 UP 近期投稿可能不完整，建议先配置）"
-            )
+            template += "\n（未配置 SESSDATA：字幕、评论和 UP 近期投稿可能不完整，建议先配置）"
+        return template
+
+    async def _send_ack(self, event, pending: dict) -> None:
+        text = self._ack_text(str(pending.get("kind") or "video"), event.unified_msg_origin)
+        if not text:
+            return
         try:
-            await event.send(MessageChain([Plain(template)]))
+            await event.send(MessageChain([Plain(text)]))
         except Exception as exc:
             logger.warning(f"{LOG} 开始提示发送失败：{exc}")
 
@@ -1055,6 +1210,14 @@ class BilibiliEyesPlugin(Star):
     async def on_llm_request(self, event: AstrMessageEvent, req):
         """注入观看笔记（指令触发）或链接/视频提示（模型自主决定）。"""
 
+        # 后台观看结果唤醒的事件：prompt 里已经带好观看结果和触发上下文，
+        # 不再注入链接提示/追问摘要，避免重复污染。
+        getter = getattr(event, "get_extra", None)
+        wakeup_marker = getter(bg.WAKEUP_EXTRA_KEY) if callable(getter) else None
+        if wakeup_marker or getattr(event, "event_kind", "") == "agent_wakeup":
+            logger.info(f"{LOG} 后台观看唤醒事件：umo={event.unified_msg_origin}")
+            return
+
         umo = event.unified_msg_origin
         pending = self._pending.get(umo)
         if pending:
@@ -1089,9 +1252,10 @@ class BilibiliEyesPlugin(Star):
         try:
             kind = pending.get("kind")
             timeout = self._int_opt(
-                "prepare_timeout_video" if kind == "video" else "prepare_timeout_up",
-                240 if kind == "video" else 25,
+                "prepare_timeout_up" if kind != "video" else "subagent_timeout",
+                25 if kind != "video" else 240,
             )
+            timeout = max(30, min(240, timeout))
             async with self._semaphore:
                 if kind == "video":
                     section = await asyncio.wait_for(
@@ -1157,10 +1321,43 @@ class BilibiliEyesPlugin(Star):
                 "用法：/看视频 <B站链接或BV号>（也可以引用带链接/卡片的消息）"
             )
             return
-        active = self._active.get(event.unified_msg_origin)
-        if active is not None:
-            await self._send_wait_notice(event, active)
-            return
+        ignored = max(0, len(refs) - 1)
+        if self._watchers.enabled():
+            if not self._quota_check(event):
+                event.should_call_llm(True)
+                yield event.plain_result("今天的观看次数已用完。")
+                return
+            dispatch = await self._dispatch_background_watch(
+                event,
+                kind="video",
+                label=refs[0],
+                payload={"ref": refs[0], "page": page, "ignored": ignored},
+                ignored=ignored,
+            )
+            if dispatch.get("ok"):
+                self._quota_consume(event)
+                event.should_call_llm(True)
+                ack = self._ack_text("video", event.unified_msg_origin)
+                if ack:
+                    yield event.plain_result(ack)
+                return
+            if dispatch.get("reason") == "duplicate":
+                event.should_call_llm(True)
+                yield event.plain_result("这个视频已经在后台看了，等结果就好～")
+                return
+            if dispatch.get("reason") in ("busy", "queue_full", "closed"):
+                event.should_call_llm(True)
+                if dispatch.get("reason") == "queue_full":
+                    msg = "后台观看队列满了，等前面几个看完再试～"
+                else:
+                    msg = (
+                        f"现在同时有 {dispatch.get('running')}/"
+                        f"{dispatch.get('max_concurrency')} 个视频在看，"
+                        "等一个看完再试～"
+                    )
+                yield event.plain_result(msg)
+                return
+        # 旧版 AstrBot 不支持编程式唤醒时，退回同步管线。
         if not self._quota_ok(event):
             event.should_call_llm(True)
             yield event.plain_result("今天的观看次数已用完。")
@@ -1170,7 +1367,7 @@ class BilibiliEyesPlugin(Star):
             "refs": refs,
             "ref": refs[0],
             "page": page,
-            "ignored": max(0, len(refs) - 1),
+            "ignored": ignored,
             "message_id": self._event_message_id(event),
             "created": time.time(),
         }
@@ -1188,10 +1385,6 @@ class BilibiliEyesPlugin(Star):
         if not query:
             event.should_call_llm(True)
             yield event.plain_result("用法：/看主页 <UID / 主页链接 / 用户名>")
-            return
-        active = self._active.get(event.unified_msg_origin)
-        if active is not None:
-            await self._send_wait_notice(event, active)
             return
         if not self._quota_ok(event):
             event.should_call_llm(True)
@@ -1428,13 +1621,16 @@ class BilibiliEyesPlugin(Star):
 
     @filter.llm_tool(name="bilibili_watch")
     async def tool_watch(self, event: AstrMessageEvent, bvid: str):
-        """看一个 B 站视频，返回你刚才观看后看到的客观内容（画面/字幕/评论等）。
+        """看一个 B 站视频。本工具只负责“派发”，会立即返回，不会等待观看结果。
 
         什么时候调用：
         - 用户明确想让你看、总结、评价、解释或回答与某个 B站视频内容有关的问题；
         - 用户消息或引用消息里带 B站链接，并且你判断需要看到视频内容才能回答。
         什么时候不要调用：用户只是分享链接、随口提到、或问题与视频内容无关时，
         不要调用，直接按普通聊天回复即可。
+        调用后：后台子智能体会在独立链路里观看，完成后结果会自动回传给你（同一段对话里，
+        可能隔几分钟）。这段时间你可以继续和用户聊当前话题；不要等待、不要重复调用本工具，
+        也不要在结果回来前编造视频内容。
         用户给的链接不要自己直接抓取（站外直连会 404/风控），要看内容只能用本工具。
 
         Args:
@@ -1445,20 +1641,41 @@ class BilibiliEyesPlugin(Star):
             return self._text_tool_result("B站观看功能未启用。")
         if not self._session_allowed(event):
             return self._text_tool_result("当前会话未启用 B站观看功能。")
-        if not self._quota_ok(event):
-            return self._text_tool_result("今天的观看次数已用完。")
         refs = bc.extract_video_refs(str(bvid or "")) or [str(bvid or "").strip()]
         refs = [ref for ref in refs if ref]
         if not refs:
             return self._text_tool_result("没有识别到有效的 B 站链接。")
         ignored = max(0, len(refs) - 1)
+        page = bc.extract_page(str(bvid))
+
+        if self._watchers.enabled():
+            if not self._quota_check(event):
+                return self._text_tool_result("今天的观看次数已用完。")
+            dispatch = await self._dispatch_background_watch(
+                event,
+                kind="video",
+                label=refs[0],
+                payload={"ref": refs[0], "page": page, "ignored": ignored},
+                ignored=ignored,
+            )
+            if dispatch.get("ok"):
+                self._quota_consume(event)
+                return self._text_tool_result(self._dispatch_result_text(dispatch))
+            if dispatch.get("reason") == "duplicate":
+                return self._text_tool_result(self._dispatch_duplicate_text(dispatch))
+            if dispatch.get("reason") in ("busy", "queue_full", "closed"):
+                return self._text_tool_result(self._dispatch_busy_text(dispatch))
+
+        # 旧版 AstrBot 不支持编程式唤醒时，退回同步观看。
+        if not self._quota_ok(event):
+            return self._text_tool_result("今天的观看次数已用完。")
         umo = event.unified_msg_origin
         job = Job(started=time.monotonic(), stage="取信息", bvid=refs[0])
         self._active[umo] = job
         try:
             async with self._semaphore:
                 material, digest = await self._collect_video_once(
-                    job, event, refs[0], bc.extract_page(str(bvid))
+                    job, event, refs[0], page
                 )
             if not digest:
                 return self._text_tool_result(
@@ -1485,12 +1702,14 @@ class BilibiliEyesPlugin(Star):
 
     @filter.llm_tool(name="bilibili_video")
     async def tool_local_video(self, event: AstrMessageEvent, index: str = "1"):
-        """观看用户直接发送或引用的视频文件，返回你观看后记得的客观内容。
+        """观看用户直接发送或引用的视频文件。本工具只负责“派发”，会立即返回。
 
         什么时候调用：用户发了视频，并且希望你看看、总结、评价或回答视频内容相关的问题。
         什么时候不要调用：只是分享视频、不需要你看内容时，直接按普通聊天回复。
-        这种视频没有 B站字幕、评论和简介，文字证据来自内嵌字幕 OCR 与 ASR，
-        其余依据画面；不要自己读取文件路径，也不要在失败时编造视频内容。
+        调用后：后台子智能体会在独立链路里分析画面/声音（无 B站字幕、评论和简介），
+        完成后结果会自动回传给你（可能隔几分钟）。这段时间可以继续和用户聊当前话题；
+        不要等待、不要重复调用本工具，也不要在结果回来前编造视频内容。
+        不要自己读取文件路径，也不要在失败时编造内容。
         档位（普通/增强/极致）与 B站视频一致，由插件配置决定。
 
         Args:
@@ -1516,20 +1735,35 @@ class BilibiliEyesPlugin(Star):
             return self._text_tool_result(
                 f"这条消息只有 {len(videos)} 个视频文件，index 应为 1~{len(videos)}。"
             )
+        entry = videos[wanted - 1]
+
+        if self._watchers.enabled():
+            if not self._quota_check(event):
+                return self._text_tool_result("今天的观看次数已用完。")
+            dispatch = await self._dispatch_background_watch(
+                event,
+                kind="local_video",
+                label=str(entry.get("name") or f"第 {wanted} 个视频"),
+                payload={"entry": entry},
+            )
+            if dispatch.get("ok"):
+                self._quota_consume(event)
+                return self._text_tool_result(self._dispatch_result_text(dispatch))
+            if dispatch.get("reason") == "duplicate":
+                return self._text_tool_result(self._dispatch_duplicate_text(dispatch))
+            if dispatch.get("reason") in ("busy", "queue_full", "closed"):
+                return self._text_tool_result(self._dispatch_busy_text(dispatch))
+
+        # 旧版 AstrBot 不支持编程式唤醒时，退回同步观看。
         if not self._quota_ok(event):
             return self._text_tool_result("今天的观看次数已用完。")
         umo = event.unified_msg_origin
-        active = self._active.get(umo)
-        if active is not None:
-            return self._text_tool_result(
-                f"正在处理上一个任务（{active.stage}），请稍等一下再试。"
-            )
         job = Job(started=time.monotonic(), stage="读取视频文件", bvid=f"local:{wanted}")
         self._active[umo] = job
         try:
             async with self._semaphore:
                 material, digest = await self._collect_local_video_once(
-                    job, event, videos[wanted - 1]
+                    job, event, entry
                 )
             if not digest:
                 return self._text_tool_result(
@@ -1642,7 +1876,10 @@ class BilibiliEyesPlugin(Star):
             return text_result("请提供要追问的问题。")
         hit = self._materials.get(event.unified_msg_origin)
         if not hit:
-            return text_result("最近没有看过的视频；请先让我看一个视频再追问。")
+            waiting = self._background_waiting_hint(event)
+            return text_result(
+                waiting or "最近没有看过的视频；请先让我看一个视频再追问。"
+            )
         material, _digest = hit
         if bvid:
             refs = bc.extract_video_refs(str(bvid))
@@ -1746,7 +1983,10 @@ class BilibiliEyesPlugin(Star):
             return text_result("B站观看功能未启用。")
         hit = self._materials.get(event.unified_msg_origin)
         if not hit:
-            return text_result("最近没有看过的视频；请先让我看一个视频再截图。")
+            waiting = self._background_waiting_hint(event)
+            return text_result(
+                waiting or "最近没有看过的视频；请先让我看一个视频再截图。"
+            )
         material, _digest = hit
         if bvid:
             refs = bc.extract_video_refs(str(bvid))
@@ -1960,7 +2200,7 @@ class BilibiliEyesPlugin(Star):
         name = _video_component_name(component)
         if not self._bool_opt("local_video_enabled"):
             raise LocalVideoError("聊天视频解析未启用")
-        timeout = max(30, min(180, self._int_opt("prepare_timeout_video", 240) // 2))
+        timeout = max(180, min(600, self._int_opt("background_timeout_seconds", 3600) // 4))
         try:
             source = await asyncio.wait_for(
                 component.convert_to_file_path(), timeout=timeout
@@ -2466,13 +2706,14 @@ class BilibiliEyesPlugin(Star):
         if not cfg.enabled:
             return False
         if job:
-            # AstrBot 的本地工具上限是 300s；给后续帧/子代理留出时间，
-            # 避免 OCR 一直占满预算导致整个 bilibili_watch 被取消。
-            elapsed = time.monotonic() - float(job.started)
-            cfg.time_budget = min(
-                float(cfg.time_budget or 150),
-                max(20.0, 285.0 - elapsed - 80.0),
-            )
+            if not getattr(job, "background", False):
+                # 同步回退路径仍受 AstrBot 本地工具 300s 上限约束；
+                # 后台任务已解耦，不再压缩 OCR 预算。
+                elapsed = time.monotonic() - float(job.started)
+                cfg.time_budget = min(
+                    float(cfg.time_budget or 150),
+                    max(20.0, 285.0 - elapsed - 80.0),
+                )
             job.stage = "内嵌字幕 OCR"
         try:
             info = await self._stream_info_for(material)
@@ -2670,12 +2911,12 @@ class BilibiliEyesPlugin(Star):
                     if enhanced
                     else "subagent_timeout"
                 ),
-                300 if (enhanced or extreme) else 180,
+                600 if (enhanced or extreme) else 300,
             )
             timeout = configured_timeout
-            if job is not None:
-                # AstrBot 本地工具硬超时 300s；给取流/取帧/收尾留余量，
-                # 避免子代理超时等于工具超时，导致 fallback 根本没机会执行。
+            if job is not None and not getattr(job, "background", False):
+                # 同步回退路径受 AstrBot 本地工具 300s 上限约束；
+                # 后台任务的子代理运行在独立链路，使用配置的完整超时。
                 elapsed = time.monotonic() - float(job.started)
                 timeout = min(
                     configured_timeout,
@@ -2720,9 +2961,9 @@ class BilibiliEyesPlugin(Star):
                         f"其他 {len(raw_other)}→{other_max}"
                     )
                     compress_timeout = max(
-                        30, self._int_opt("extreme_subagent_timeout", 300)
+                        30, self._int_opt("extreme_subagent_timeout", 600)
                     )
-                    if job is not None:
+                    if job is not None and not getattr(job, "background", False):
                         compress_timeout = min(
                             compress_timeout,
                             max(30, int(285 - (time.monotonic() - job.started) - 25)),
@@ -2815,7 +3056,7 @@ class BilibiliEyesPlugin(Star):
         self, material: bc.Material, event
     ) -> bool:
         client = self._client()
-        job = self._active.get(event.unified_msg_origin)
+        job = self._job_for_umo(event.unified_msg_origin)
         if job:
             job.stage = "增强取帧"
         try:
@@ -2930,7 +3171,7 @@ class BilibiliEyesPlugin(Star):
         """极致模式：文本/画面画像 → 动态帧数 → 可读性多图。"""
 
         client = self._client()
-        job = self._active.get(event.unified_msg_origin)
+        job = self._job_for_umo(event.unified_msg_origin)
         if job:
             job.stage = "极致取帧"
         try:
@@ -3156,7 +3397,7 @@ class BilibiliEyesPlugin(Star):
         if material.frames:
             return
         client = self._client()
-        job = self._active.get(event.unified_msg_origin)
+        job = self._job_for_umo(event.unified_msg_origin)
         if job:
             job.stage = "截帧"
         try:
@@ -3351,6 +3592,9 @@ class BilibiliEyesPlugin(Star):
         target = raw_current or wanted
         page = int(session.get("page") or 1)
         if not target:
+            waiting = self._background_waiting_hint(event)
+            if waiting:
+                return None, waiting
             return None, "最近没有看过的视频；请先让我看一个视频再查原文。"
         try:
             hit = self._materials.get(umo)

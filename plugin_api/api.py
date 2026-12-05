@@ -297,6 +297,13 @@ class PluginWebApi:
             self.plugin._account_cache = None
         return {"restart_required": restart_required}
 
+    def _background_snapshot(self) -> dict:
+        watchers = getattr(self.plugin, "_watchers", None)
+        try:
+            return watchers.snapshot() if watchers is not None else {}
+        except Exception:
+            return {}
+
     async def status(self):
         try:
             login = self.plugin._login_summary()
@@ -309,7 +316,7 @@ class PluginWebApi:
                 pass
             return self._ok(
                 status={
-                    "version": "1.0.0",
+                    "version": "1.1.0",
                     "plugin_name": "astrbot_plugin_bilibili_eyes",
                     "data_dir": str(self._data_dir()),
                     "login": {**login, "account": account},
@@ -326,6 +333,7 @@ class PluginWebApi:
                     },
                     "ffmpeg": {"path": ffmpeg_path, "available": bool(ffmpeg_path)},
                     "cache": cache,
+                    "background": self._background_snapshot(),
                     "registered_apis": [item[0] for item in self._routes],
                     "server_time": int(time.time()),
                 }
@@ -487,7 +495,7 @@ class PluginWebApi:
             last = videos[0] if videos else None
             return self._ok(
                 overview={
-                    "version": "1.0.0",
+                    "version": "1.1.0",
                     "enabled": self.plugin._bool_opt("enabled"),
                     "video_mode": self.plugin._video_mode(),
                     "last_video": last,
@@ -667,6 +675,7 @@ class PluginWebApi:
                 )
             return self._ok(
                 mode=self.plugin._video_mode(),
+                background=self._background_snapshot(),
                 notes=len(notes),
                 transcripts=len(transcripts),
                 recent=recent,
