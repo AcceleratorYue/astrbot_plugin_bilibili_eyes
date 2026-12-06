@@ -2218,7 +2218,13 @@ def test_background_cancel_and_records() -> None:
             return int(self.config.get(key, default))
 
         def _new_background_job(self):
-            return SimpleNamespace(stage="排队中", started=0.0, frames=2)
+            return SimpleNamespace(
+                stage="排队中",
+                started=0.0,
+                frames=2,
+                title="测试标题 BV1SLOW",
+                bvid="BV1SLOW",
+            )
 
     class FakeEvent:
         unified_msg_origin = "aiocqhttp:FriendMessage:cancel"
@@ -2302,6 +2308,7 @@ def test_background_cancel_and_records() -> None:
         assert plugin.context.queue.qsize() == 1, "取消后 worker 应继续处理新任务"
         assert store.get(third["task_id"])["status"] == "succeeded"
         assert store.get(third["task_id"])["wake_ok"] is True
+        assert store.get(third["task_id"])["title"] == "测试标题 BV1SLOW", "结束前应补标题"
         await manager.close()
 
     asyncio.run(run())

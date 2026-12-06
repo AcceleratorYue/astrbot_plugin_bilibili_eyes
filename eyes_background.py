@@ -685,6 +685,7 @@ class BackgroundWatchManager:
                     if task.build_success
                     else str(digest)
                 )
+                self._sync_job_record(task)
                 wake_ok = await self._wake(task, prompt, ok=True)
                 self._finish_record(
                     task,
@@ -719,6 +720,7 @@ class BackgroundWatchManager:
             if task.build_failure
             else f"观看任务失败：{reason}"
         )
+        self._sync_job_record(task)
         wake_ok = await self._wake(task, prompt, ok=False)
         self._finish_record(
             task,
@@ -734,20 +736,46 @@ class BackgroundWatchManager:
         )
 
     async def _progress(self, task: WatchTask) -> None:
-        """把 Job.stage 同步进任务记录，WebUI 才能看到当前在做什么。"""
+        """把 Job.stage/标题同步进任务记录，WebUI 才能看到当前在做什么。"""
 
         last = ""
+        last_title = ""
         while task.status == "running":
             await asyncio.sleep(2.0)
             if task.status != "running":
                 return
             job = getattr(task, "job", None)
+            title = str(getattr(job, "title", "") or "").strip()
+            if title and title != last_title:
+                last_title = title
+                task.payload["title"] = title
+                bvid = str(getattr(job, "bvid", "") or "").strip()
+                if bvid:
+                    task.payload["bvid"] = bvid
+                self._update_record(task, title=title, bvid=bvid or task.payload.get("bvid") or "")
             stage = str(getattr(job, "stage", "") or "").strip()
             if not stage or stage == last:
                 continue
             last = stage
             task.stage = stage
             self._update_record(task, stage=stage)
+
+    def _sync_job_record(self, task: WatchTask) -> None:
+        """结束前把标题/BV 补进记录，避免任务页只显示 BV。"""
+
+        job = getattr(task, "job", None)
+        title = str(getattr(job, "title", "") or "").strip()
+        bvid = str(getattr(job, "bvid", "") or "").strip()
+        if title:
+            task.payload["title"] = title
+        if bvid:
+            task.payload["bvid"] = bvid
+        if title or bvid:
+            self._update_record(
+                task,
+                title=title or task.payload.get("title") or "",
+                bvid=bvid or task.payload.get("bvid") or "",
+            )
 
     async def _heartbeat(self, task: WatchTask) -> None:
         interval = max(0, self._int_opt("background_heartbeat_seconds", 300))
