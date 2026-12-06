@@ -10,6 +10,9 @@
 - 并发上限 ``background_max_concurrency``（默认 2）；忙碌时可拒绝或排队；
 - 后台任务不占用 AstrBot 本地工具 300s 超时，只保留较长的兜底超时；
 - 心跳可选：只写日志，或按模板向会话发送“还在看”提示；
+- 每一笔派发/排队/观看/结束都写进 ``eyes_tasks.TaskStore``，WebUI 任务页可查；
+- 支持取消：模型调用 ``bilibili_cancel_watch`` 或用户发 ``/取消观看`` 时终止
+  排队或正在观看的任务，取消记录同样留档；
 - 唤醒失败/平台不可用时退回“直接发一条说明”，不会丢任务结果。
 """
 
@@ -19,6 +22,7 @@ import asyncio
 import time
 import uuid
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from astrbot.api import logger
@@ -37,6 +41,11 @@ except Exception:  # pragma: no cover
     Plain = None  # type: ignore[assignment]
     MessageChain = None  # type: ignore[assignment]
 
+try:
+    from . import eyes_tasks as et
+except ImportError:  # pragma: no cover - 直接运行测试时
+    import eyes_tasks as et  # type: ignore[no-redef]
+
 LOG = "[B站之眼·后台]"
 WAKEUP_EXTRA_KEY = "_astrbot_bilibili_eyes_wakeup"
 
@@ -53,6 +62,7 @@ class WatchTask:
     context_text: str
     payload: dict = field(default_factory=dict)
     ignored: int = 0
+    source: str = "tool"
     created: float = field(default_factory=time.time)
     status: str = "queued"  # queued / running / succeeded / failed / cancelled
     stage: str = "排队中"
@@ -60,6 +70,9 @@ class WatchTask:
     started: float = 0.0
     finished: float = 0.0
     error: str = ""
+    cancelled: bool = False
+    cancel_by: str = ""
+    cancel_reason: str = ""
     runner: Callable[["WatchTask"], Awaitable[Any]] | None = None
     build_success: Callable[["WatchTask", Any, str], str] | None = None
     build_failure: Callable[["WatchTask", str], str] | None = None
@@ -88,8 +101,11 @@ class BackgroundWatchManager:
         self._tasks: dict[str, WatchTask] = {}
         self._queue: asyncio.Queue[WatchTask | None] | None = None
         self._workers: list[asyncio.Task] = []
+        self._running_jobs: dict[str, asyncio.Task] = {}
         self._running = 0
         self._closed = False
+        self._store = None
+        self._store_ready = False
 
     # -- 配置/能力 -----------------------------------------------------
 
@@ -132,6 +148,81 @@ class BackgroundWatchManager:
         value = self._str_opt("background_busy_policy", "queue").strip().lower()
         return value if value in ("queue", "reject") else "queue"
 
+    # -- 任务记录 -----------------------------------------------------
+
+    @property
+    def store(self):
+        """延迟创建任务记录；插件没提供数据目录时返回 None（测试环境）。"""
+
+        if self._store_ready:
+            return self._store
+        self._store_ready = True
+        ready = getattr(self.plugin, "_task_store", None)
+        if ready is not None:
+            self._store = ready
+            return self._store
+        try:
+            directory = Path(self.plugin._data_dir()) / "tasks"
+            self._store = et.TaskStore(directory)
+        except Exception as exc:  # pragma: no cover - 测试/异常环境
+            logger.info(f"{LOG} 任务记录不可用：{exc}")
+            self._store = None
+        return self._store
+
+    def _record(
+        self,
+        task: WatchTask,
+        status: str,
+        *,
+        stage: str = "",
+        **fields: Any,
+    ) -> None:
+        store = self.store
+        if store is None:
+            return
+        try:
+            payload = {
+                "kind": task.kind,
+                "label": task.label,
+                "bvid": str(task.payload.get("bvid") or ""),
+                "avid": str(task.payload.get("avid") or ""),
+                "page": int(task.payload.get("page") or 1),
+                "title": str(task.payload.get("title") or ""),
+                "up_name": str(task.payload.get("up_name") or ""),
+                "umo": task.umo,
+                "source": task.source,
+                "mode": str(task.payload.get("mode") or ""),
+                "ignored": int(task.ignored or 0),
+            }
+            payload.update(fields)
+            store.create(
+                task_id=task.task_id,
+                status=status,
+                stage=stage or et.STATUS_LABELS.get(status, status),
+                chat_context=task.context_text,
+                **payload,
+            )
+        except Exception:
+            logger.warning(f"{LOG} 任务记录创建失败：task={task.task_id}")
+
+    def _update_record(self, task: WatchTask, **fields: Any) -> None:
+        store = self.store
+        if store is None:
+            return
+        try:
+            store.update(task.task_id, **fields)
+        except Exception:
+            logger.debug(f"{LOG} 任务记录更新失败：task={task.task_id}")
+
+    def _finish_record(self, task: WatchTask, status: str, **fields: Any) -> None:
+        store = self.store
+        if store is None:
+            return
+        try:
+            store.finish(task.task_id, status, **fields)
+        except Exception:
+            logger.warning(f"{LOG} 任务记录收尾失败：task={task.task_id}")
+
     # -- 查询 ---------------------------------------------------------
 
     def _active_tasks(self) -> list[WatchTask]:
@@ -162,13 +253,139 @@ class BackgroundWatchManager:
         tasks = sorted(
             self._tasks.values(), key=lambda item: item.created, reverse=True
         )
+        store = self.store
         return {
             "running": self._running,
             "queued": sum(1 for item in tasks if item.status == "queued"),
             "max_concurrency": self.max_concurrency,
             "busy_policy": self._busy_policy(),
+            "counts": store.counts() if store is not None else {},
             "tasks": [item.to_dict() for item in tasks[:20]],
         }
+
+    def task_list(
+        self,
+        *,
+        statuses: list[str] | None = None,
+        limit: int = 100,
+        offset: int = 0,
+        query: str = "",
+        umo: str = "",
+    ) -> dict:
+        store = self.store
+        if store is None:
+            return {"rows": [], "total": 0, "counts": {}}
+        matched = store.list(
+            statuses=statuses,
+            limit=10000,
+            offset=0,
+            query=query,
+            umo=umo,
+        )
+        offset = max(0, int(offset))
+        limit = max(1, int(limit))
+        rows = matched[offset : offset + limit]
+        for row in rows:
+            row["status_label"] = et.STATUS_LABELS.get(
+                str(row.get("status") or ""), str(row.get("status") or "")
+            )
+            row["stage_label"] = et.STAGE_LABELS.get(
+                str(row.get("stage") or ""), str(row.get("stage") or "")
+            )
+        return {"rows": rows, "total": len(matched), "counts": store.counts()}
+
+    def task_detail(self, task_id: str) -> dict | None:
+        store = self.store
+        if store is None:
+            return None
+        record = store.public(task_id)
+        if not record:
+            return None
+        record["status_label"] = et.STATUS_LABELS.get(
+            str(record.get("status") or ""), str(record.get("status") or "")
+        )
+        record["stage_label"] = et.STAGE_LABELS.get(
+            str(record.get("stage") or ""), str(record.get("stage") or "")
+        )
+        return record
+
+    # -- 取消 ---------------------------------------------------------
+
+    def cancel(
+        self,
+        *,
+        task_id: str = "",
+        umo: str = "",
+        reason: str = "",
+        by: str = "model",
+    ) -> dict:
+        """取消排队中/正在观看的任务。
+
+        Returns:
+            ``{"cancelled": n, "tasks": [...], "reason": "..."}``；找不到任务时
+            ``cancelled=0`` 并给出 ``reason`` 说明（none/running_unknown）。
+        """
+
+        targets: list[WatchTask] = []
+        if task_id:
+            task = self._tasks.get(str(task_id).strip())
+            if task is not None and task.status in ("queued", "running"):
+                targets.append(task)
+        else:
+            for task in self._tasks.values():
+                if task.status not in ("queued", "running"):
+                    continue
+                if umo and task.umo != umo:
+                    continue
+                targets.append(task)
+        if not targets:
+            return {
+                "cancelled": 0,
+                "tasks": [],
+                "reason": "none",
+                "message": "没有在排队或观看中的任务",
+            }
+
+        cancelled: list[dict] = []
+        for task in targets:
+            task.cancelled = True
+            task.cancel_by = str(by or "model")
+            task.cancel_reason = str(reason or "")
+            if task.status == "running":
+                running = self._running_jobs.get(task.task_id)
+                if running is not None:
+                    running.cancel()
+                else:
+                    task.status = "cancelled"
+                    task.finished = time.time()
+                    task.stage = "已取消"
+            else:
+                # 排队中：标记后 worker 取到会直接跳过。
+                task.status = "cancelled"
+                task.finished = time.time()
+                task.stage = "已取消"
+            store = self.store
+            if store is not None:
+                try:
+                    store.mark_cancelled(
+                        task.task_id, by=task.cancel_by, reason=task.cancel_reason
+                    )
+                except Exception:
+                    logger.warning(f"{LOG} 取消记录写入失败：task={task.task_id}")
+            cancelled.append(
+                {
+                    "task_id": task.task_id,
+                    "label": task.label,
+                    "kind": task.kind,
+                    "status": task.status,
+                    "was_running": bool(task.started),
+                }
+            )
+            logger.info(
+                f"{LOG} 取消任务 {task.task_id}：{task.label} "
+                f"by={task.cancel_by} reason={task.cancel_reason or '-'}"
+            )
+        return {"cancelled": len(cancelled), "tasks": cancelled, "reason": "ok"}
 
     # -- 派发 ---------------------------------------------------------
 
@@ -185,6 +402,7 @@ class BackgroundWatchManager:
         build_failure: Callable[[WatchTask, str], str],
         on_success: Callable[[Any, str], Any] | None = None,
         ignored: int = 0,
+        source: str = "tool",
     ) -> dict:
         """登记一个后台观看任务。
 
@@ -215,6 +433,14 @@ class BackgroundWatchManager:
                 and existing.label == label
                 and existing.status in ("queued", "running")
             ):
+                store = self.store
+                if store is not None:
+                    record = store.get(existing.task_id)
+                    if record is not None:
+                        store.update(
+                            existing.task_id,
+                            duplicate_hits=int(record.get("duplicate_hits") or 0) + 1,
+                        )
                 return {
                     "ok": False,
                     "reason": "duplicate",
@@ -229,6 +455,10 @@ class BackgroundWatchManager:
         in_flight = running + queued
         policy = self._busy_policy()
         if policy == "reject" and in_flight >= self.max_concurrency:
+            self._record_rejected(
+                event, kind, label, payload, context_text, source, ignored,
+                status="rejected", reason="busy",
+            )
             return {
                 "ok": False,
                 "reason": "busy",
@@ -238,6 +468,10 @@ class BackgroundWatchManager:
             }
         queue_limit = max(0, self._int_opt("background_queue_limit", 8))
         if policy == "queue" and in_flight >= self.max_concurrency + queue_limit:
+            self._record_rejected(
+                event, kind, label, payload, context_text, source, ignored,
+                status="rejected", reason="queue_full",
+            )
             return {
                 "ok": False,
                 "reason": "queue_full",
@@ -247,7 +481,7 @@ class BackgroundWatchManager:
             }
 
         task = WatchTask(
-            task_id=uuid.uuid4().hex[:10],
+            task_id=et.TaskStore.new_id(),
             kind=kind,
             label=label,
             event=event,
@@ -257,6 +491,7 @@ class BackgroundWatchManager:
             context_text=context_text,
             payload=payload,
             ignored=ignored,
+            source=source,
             status="queued",
             runner=runner,
             build_success=build_success,
@@ -271,6 +506,12 @@ class BackgroundWatchManager:
         await self._queue.put(task)
         queue_position = max(1, in_flight - self.max_concurrency + 1)
         status = "started" if in_flight < self.max_concurrency else "queued"
+        self._record(
+            task,
+            status,
+            stage="排队中" if status == "queued" else "开始观看",
+            queue_position=queue_position,
+        )
         logger.info(
             f"{LOG} 派发 {task.kind} 任务 {task.task_id}：{task.label} "
             f"status={status} running={running} queued={queued} "
@@ -284,6 +525,42 @@ class BackgroundWatchManager:
             "running": running,
             "queued": queued,
         }
+
+    def _record_rejected(
+        self,
+        event: Any,
+        kind: str,
+        label: str,
+        payload: dict,
+        context_text: str,
+        source: str,
+        ignored: int,
+        *,
+        status: str,
+        reason: str,
+    ) -> None:
+        store = self.store
+        if store is None:
+            return
+        try:
+            store.create(
+                task_id=et.TaskStore.new_id(),
+                kind=kind,
+                label=label,
+                bvid=str(payload.get("bvid") or ""),
+                page=int(payload.get("page") or 1),
+                title=str(payload.get("title") or ""),
+                umo=str(getattr(event, "unified_msg_origin", "") or ""),
+                source=source,
+                status=status,
+                stage=et.STATUS_LABELS.get(status, status),
+                reason=reason,
+                ignored=int(ignored or 0),
+                finished=time.time(),
+                chat_context=str(context_text or ""),
+            )
+        except Exception:
+            logger.warning(f"{LOG} 拒收记录写入失败：{label}")
 
     def _new_job(self) -> Any:
         factory = getattr(self.plugin, "_new_background_job", None)
@@ -309,11 +586,24 @@ class BackgroundWatchManager:
             try:
                 if task is None:
                     return
+                if task.cancelled or task.status == "cancelled":
+                    # 排队期间已被取消：不执行、不唤醒。
+                    continue
+                # 每个任务跑在自己的子任务里：取消任务只杀子任务，worker 还能接下一个。
+                job_task = asyncio.create_task(self._execute(task))
+                self._running_jobs[task.task_id] = job_task
                 self._running += 1
                 try:
-                    await self._execute(task)
+                    await job_task
+                except asyncio.CancelledError:
+                    if job_task.cancelled():
+                        continue
+                    raise
+                except Exception:
+                    logger.exception(f"{LOG} 任务执行异常：{task.task_id}")
                 finally:
                     self._running -= 1
+                    self._running_jobs.pop(task.task_id, None)
             finally:
                 self._queue.task_done()
 
@@ -322,17 +612,25 @@ class BackgroundWatchManager:
     async def _execute(self, task: WatchTask) -> None:
         if self._closed:
             task.status = "cancelled"
+            self._finish_record(task, "cancelled", reason="closed")
             return
         runner = task.runner
         if runner is None:
             task.status = "failed"
             task.error = "runner_missing"
+            self._finish_record(task, "failed", error="runner_missing")
             return
         task.status = "running"
-        task.started = time.monotonic()
+        task.started = time.time()
         task.stage = "开始观看"
+        self._update_record(
+            task, status="running", started=task.started, stage="开始观看"
+        )
         heartbeat = asyncio.create_task(
             self._heartbeat(task), name=f"bili-eyes-heartbeat-{task.task_id}"
+        )
+        progress = asyncio.create_task(
+            self._progress(task), name=f"bili-eyes-progress-{task.task_id}"
         )
         timeout = max(0, self._int_opt("background_timeout_seconds", 3600))
         try:
@@ -347,6 +645,18 @@ class BackgroundWatchManager:
         except asyncio.CancelledError:
             task.status = "cancelled"
             task.finished = time.time()
+            task.stage = "已取消"
+            store = self.store
+            if store is not None:
+                try:
+                    store.mark_cancelled(
+                        task.task_id,
+                        by=task.cancel_by or "model",
+                        reason=task.cancel_reason,
+                    )
+                except Exception:
+                    logger.debug(f"{LOG} 取消收尾写入失败：task={task.task_id}")
+            logger.info(f"{LOG} 后台任务已取消 {task.task_id}：{task.label}")
             raise
         except Exception as exc:
             logger.exception(f"{LOG} 后台任务 {task.task_id} 异常")
@@ -362,6 +672,7 @@ class BackgroundWatchManager:
                 await self._finish_failure(task, "subagent_failed")
             else:
                 task.status = "succeeded"
+                task.stage = "已完成"
                 if task.on_success is not None:
                     try:
                         result = task.on_success(material, digest)
@@ -374,15 +685,33 @@ class BackgroundWatchManager:
                     if task.build_success
                     else str(digest)
                 )
-                await self._wake(task, prompt, ok=True)
+                wake_ok = await self._wake(task, prompt, ok=True)
+                self._finish_record(
+                    task,
+                    "succeeded",
+                    wake_ok=wake_ok,
+                    note_available=True,
+                    transcript_available=True,
+                    frames=self._frames_of(task),
+                    stage="已完成",
+                )
                 logger.info(f"{LOG} 后台任务完成 {task.task_id}：{task.label}")
         finally:
-            heartbeat.cancel()
-            try:
-                await heartbeat
-            except (asyncio.CancelledError, Exception):
-                pass
+            for listener in (heartbeat, progress):
+                listener.cancel()
+                try:
+                    await listener
+                except (asyncio.CancelledError, Exception):
+                    pass
             task.finished = task.finished or time.time()
+
+    @staticmethod
+    def _frames_of(task: WatchTask) -> int:
+        job = getattr(task, "job", None)
+        try:
+            return int(getattr(job, "frames", 0) or 0)
+        except Exception:
+            return 0
 
     async def _finish_failure(self, task: WatchTask, reason: str) -> None:
         prompt = (
@@ -390,10 +719,35 @@ class BackgroundWatchManager:
             if task.build_failure
             else f"观看任务失败：{reason}"
         )
-        await self._wake(task, prompt, ok=False)
+        wake_ok = await self._wake(task, prompt, ok=False)
+        self._finish_record(
+            task,
+            "failed",
+            error=str(task.error or reason),
+            reason=str(reason),
+            wake_ok=wake_ok,
+            frames=self._frames_of(task),
+            stage="观看失败",
+        )
         logger.info(
             f"{LOG} 后台任务失败 {task.task_id}：{task.label} reason={reason}"
         )
+
+    async def _progress(self, task: WatchTask) -> None:
+        """把 Job.stage 同步进任务记录，WebUI 才能看到当前在做什么。"""
+
+        last = ""
+        while task.status == "running":
+            await asyncio.sleep(2.0)
+            if task.status != "running":
+                return
+            job = getattr(task, "job", None)
+            stage = str(getattr(job, "stage", "") or "").strip()
+            if not stage or stage == last:
+                continue
+            last = stage
+            task.stage = stage
+            self._update_record(task, stage=stage)
 
     async def _heartbeat(self, task: WatchTask) -> None:
         interval = max(0, self._int_opt("background_heartbeat_seconds", 300))
@@ -412,7 +766,7 @@ class BackgroundWatchManager:
             if now - last < interval:
                 continue
             last = now
-            elapsed = _fmt_elapsed(now - task.started)
+            elapsed = _fmt_elapsed(now - (task.started or now))
             stage = str(task.stage or "处理中")
             logger.info(
                 f"{LOG} 心跳 {task.task_id}：{task.label} "
@@ -440,7 +794,13 @@ class BackgroundWatchManager:
         source_event = task.event
         try:
             message_obj = getattr(source_event, "message_obj", None)
-            if message_obj is None or not hasattr(message_obj, "sender"):
+            # AgentWakeupEvent 会读 message_obj.self_id / sender；测试或残缺事件
+            # 缺少这些字段时退化成不挂 source_event，避免整个唤醒失败。
+            if (
+                message_obj is None
+                or getattr(message_obj, "sender", None) is None
+                or not getattr(message_obj, "self_id", "")
+            ):
                 source_event = None
         except Exception:
             source_event = None
@@ -511,7 +871,22 @@ class BackgroundWatchManager:
             worker.cancel()
         if workers:
             await asyncio.gather(*workers, return_exceptions=True)
+        # 插件重载时正在跑的任务按「中断」留档，而不是假装还在跑。
+        store = self.store
+        for task in list(self._tasks.values()):
+            if task.status in ("queued", "running"):
+                if store is not None:
+                    try:
+                        store.finish(
+                            task.task_id,
+                            "interrupted",
+                            error="plugin_reload",
+                            reason="plugin_reload",
+                        )
+                    except Exception:
+                        pass
         self._tasks.clear()
+        self._running_jobs.clear()
 
 
 def _fmt_elapsed(seconds: float) -> str:

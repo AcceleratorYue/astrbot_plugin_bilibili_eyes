@@ -2111,6 +2111,249 @@ def test_digest_background_budget() -> None:
     print("✅ 后台观看：子代理超时不再被 300s 工具预算压缩")
 
 
+def test_task_store_lifecycle() -> None:
+    import tempfile
+    import eyes_tasks as ets
+
+    directory = Path(tempfile.mkdtemp()) / "tasks"
+    store = ets.TaskStore(directory)
+    queued = store.create(
+        kind="video",
+        label="BV1TASK",
+        bvid="BV1TASK",
+        page=1,
+        umo="test:GroupMessage:tasks",
+        status="queued",
+        chat_context="用户: 帮我看看这个视频\n你: 好",
+    )
+    assert store.counts()["queued"] == 1
+    assert store.context(queued["task_id"]).startswith("用户:")
+    assert queued["context_chars"] > 0
+
+    store.update(queued["task_id"], status="running", started=time.time() - 5)
+    store.finish(
+        queued["task_id"],
+        "succeeded",
+        wake_ok=True,
+        note_available=True,
+        transcript_available=True,
+        frames=4,
+    )
+    record = store.get(queued["task_id"])
+    assert record["status"] == "succeeded" and record["wake_ok"] is True
+    assert record["duration"] > 0 and record["frames"] == 4
+    assert store.counts()["succeeded"] == 1
+
+    # 未收尾的任务在重载后应标记为「已中断」，而不是继续显示在跑
+    running = store.create(kind="video", label="BV1RUN", status="running")
+    reloaded = ets.TaskStore(directory)
+    assert reloaded.get(running["task_id"])["status"] == "interrupted"
+    assert reloaded.get(queued["task_id"])["status"] == "succeeded"
+
+    # 取消留档 + 过滤查询 + 清理
+    cancelled = reloaded.create(kind="video", label="BV1CANCEL", status="queued")
+    reloaded.mark_cancelled(cancelled["task_id"], by="model", reason="用户说不用看了")
+    row = reloaded.get(cancelled["task_id"])
+    assert row["status"] == "cancelled" and row["cancel_reason"] == "用户说不用看了"
+    assert [item["label"] for item in reloaded.list(statuses=["cancelled"])] == [
+        "BV1CANCEL"
+    ]
+    assert reloaded.list(query="BV1TASK"), "应按 BV 号搜到记录"
+    removed = reloaded.clear(["succeeded", "cancelled", "interrupted"])
+    assert removed == 3, removed
+    assert reloaded.list() == []
+    print("✅ 任务记录：排队→完成留档、重载标记中断、取消留档、检索与清理")
+
+
+def test_background_cancel_and_records() -> None:
+    import tempfile
+    import eyes_background as background
+    import eyes_tasks as ets
+    from astrbot.core.platform.platform_metadata import PlatformMetadata
+
+    if not background.BackgroundWatchManager.available():
+        print("⏭ 当前 AstrBot 没有编程式唤醒 API，跳过取消测试")
+        return
+
+    class FakePlatform:
+        def meta(self):
+            return PlatformMetadata(
+                name="aiocqhttp", id="aiocqhttp", description="fake"
+            )
+
+    class FakeContext:
+        def __init__(self):
+            self.queue = asyncio.Queue()
+            self.sent = []
+
+        def get_platform_inst(self, platform_id):
+            return FakePlatform() if platform_id == "aiocqhttp" else None
+
+        def get_event_queue(self):
+            return self.queue
+
+        async def send_message(self, session, chain):
+            self.sent.append(chain)
+            return True
+
+    class FakePlugin:
+        def __init__(self, store):
+            self.context = FakeContext()
+            self._task_store = store
+            self.config = {
+                "background_max_concurrency": 1,
+                "background_busy_policy": "queue",
+                "background_queue_limit": 2,
+                "background_timeout_seconds": 30,
+                "background_heartbeat_seconds": 0,
+            }
+
+        def _opt(self, key, default=None):
+            return self.config.get(key, default)
+
+        def _bool_opt(self, key):
+            return bool(self.config.get(key, True))
+
+        def _int_opt(self, key, default=0):
+            return int(self.config.get(key, default))
+
+        def _new_background_job(self):
+            return SimpleNamespace(stage="排队中", started=0.0, frames=2)
+
+    class FakeEvent:
+        unified_msg_origin = "aiocqhttp:FriendMessage:cancel"
+        message_str = "看看 BV1CANCEL"
+        message_obj = SimpleNamespace(message_id="m-cancel", sender=None)
+
+        def get_extra(self, key, default=None):
+            return default
+
+    async def run():
+        store = ets.TaskStore(Path(tempfile.mkdtemp()) / "tasks")
+        plugin = FakePlugin(store)
+        manager = background.BackgroundWatchManager(plugin)
+        gate = asyncio.Event()
+
+        async def slow_runner(task):
+            await gate.wait()
+            return SimpleNamespace(video=SimpleNamespace(title="慢")), "DIGEST"
+
+        first = await manager.dispatch(
+            FakeEvent(),
+            kind="video",
+            label="BV1SLOW",
+            context_text="ctx-slow",
+            payload={"bvid": "BV1SLOW"},
+            runner=slow_runner,
+            build_success=lambda task, _material, digest: "SUCCESS",
+            build_failure=lambda task, reason: "FAIL",
+            source="command",
+        )
+        assert first["ok"] and first["status"] == "started", first
+        second = await manager.dispatch(
+            FakeEvent(),
+            kind="video",
+            label="BV2QUEUE",
+            context_text="ctx-queue",
+            payload={"bvid": "BV2QUEUE"},
+            runner=slow_runner,
+            build_success=lambda task, _material, digest: "SUCCESS",
+            build_failure=lambda task, reason: "FAIL",
+        )
+        assert second["status"] == "queued", second
+        await asyncio.sleep(0.1)
+
+        listed = manager.task_list()
+        assert listed["counts"]["running"] + listed["counts"]["queued"] >= 1
+        assert {row["label"] for row in listed["rows"]} >= {"BV1SLOW", "BV2QUEUE"}
+        assert any(row["source"] == "command" for row in listed["rows"])
+
+        # 排队中的任务：cancel 后 worker 取到会跳过，不会执行
+        queued_cancel = manager.cancel(task_id=second["task_id"], reason="不用看了")
+        assert queued_cancel["cancelled"] == 1, queued_cancel
+        assert store.get(second["task_id"])["status"] == "cancelled"
+
+        # 正在观看：取消子任务，worker 不应被杀掉
+        running_cancel = manager.cancel(task_id=first["task_id"], reason="停一下")
+        assert running_cancel["cancelled"] == 1, running_cancel
+        await asyncio.sleep(0.2)
+        assert store.get(first["task_id"])["status"] == "cancelled"
+        assert plugin.context.queue.qsize() == 0, "取消后不应唤醒主模型"
+
+        # worker 还活着：新任务能正常完成并唤醒
+        async def quick_runner(task):
+            return SimpleNamespace(video=SimpleNamespace(title="快")), "DIGEST2"
+
+        third = await manager.dispatch(
+            FakeEvent(),
+            kind="video",
+            label="BV3AFTER",
+            context_text="ctx-after",
+            payload={"bvid": "BV3AFTER"},
+            runner=quick_runner,
+            build_success=lambda task, _material, digest: f"SUCCESS {digest}",
+            build_failure=lambda task, reason: "FAIL",
+        )
+        assert third["ok"], third
+        for _ in range(40):
+            if plugin.context.queue.qsize() >= 1:
+                break
+            await asyncio.sleep(0.05)
+        assert plugin.context.queue.qsize() == 1, "取消后 worker 应继续处理新任务"
+        assert store.get(third["task_id"])["status"] == "succeeded"
+        assert store.get(third["task_id"])["wake_ok"] is True
+        await manager.close()
+
+    asyncio.run(run())
+    print("✅ 后台观看：取消排队/正在观看留档、不唤醒、worker 存活")
+
+
+def test_leak_filter() -> None:
+    import main as plugin_main
+
+    class Component:
+        def __init__(self, text):
+            self.text = text
+
+    class Result:
+        def __init__(self, texts):
+            self.chain = [Component(item) for item in texts]
+
+    class Event:
+        unified_msg_origin = "test:GroupMessage:leak"
+
+        def __init__(self, texts):
+            self._result = Result(texts)
+
+        def get_result(self):
+            return self._result
+
+    plugin = object.__new__(plugin_main.BilibiliEyesPlugin)
+
+    event = Event(
+        [
+            "来了来了，先给你点个支持~",
+            "[bilibili_watch 请求已派发，结果回来我再看看内容]",
+        ]
+    )
+    asyncio.run(plugin.on_decorating_result(event))
+    kept = [item.text for item in event._result.chain]
+    assert kept[0] == "来了来了，先给你点个支持~", kept
+    assert all("请求已派发" not in item for item in kept), kept
+    assert "bilibili_watch" not in "".join(kept)
+
+    # 整条都是内部提示时，这条消息应被丢弃
+    only_leak = Event(["【bilibili_watch 已派发】"])
+    asyncio.run(plugin.on_decorating_result(only_leak))
+    assert only_leak._result.chain == [], [item.text for item in only_leak._result.chain]
+
+    # 正常回复不受影响
+    normal = Event(["这个视频讲了三种取帧方式，我觉得第二种更稳。"])
+    asyncio.run(plugin.on_decorating_result(normal))
+    assert normal._result.chain[0].text.startswith("这个视频讲了三种")
+    print("✅ 发送前过滤：清掉 bilibili_watch 派发提示，正常回复不受影响")
+
+
 def test_schema() -> None:
     grouped = json.loads(
         (PLUGIN_DIR / "_conf_schema.json").read_text(encoding="utf-8")
@@ -2205,7 +2448,9 @@ def test_schema() -> None:
     meta = (PLUGIN_DIR / "metadata.yaml").read_text(encoding="utf-8")
     assert "name: astrbot_plugin_bilibili_eyes" in meta
     assert "display_name: B站之眼" in meta
-    assert "version: 1.1.0" in meta
+    assert "version: 1.2.0" in meta
+    # WebUI 标签名由 metadata 的 views 声明决定（AstrBot 4.30+），必须是中文标题
+    assert "views:" in meta and "title: B站之眼控制台" in meta
     print("✅ 配置 schema / metadata")
 
 
@@ -2279,6 +2524,9 @@ def main() -> int:
     test_background_manager_queue_and_wake()
     test_background_prompts_and_wakeup_guard()
     test_digest_background_budget()
+    test_task_store_lifecycle()
+    test_background_cancel_and_records()
+    test_leak_filter()
     test_auth_and_settings_spec()
     test_schema()
     print("\n全部离线测试通过")

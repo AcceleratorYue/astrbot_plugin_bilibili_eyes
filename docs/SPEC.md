@@ -1,6 +1,6 @@
-# astrbot_plugin_bilibili_eyes · SPEC v1.1
+# astrbot_plugin_bilibili_eyes · SPEC v1.2
 
-> 状态：已与作者确认（2026-10-22）；v1.1.0 后台观看与编程式唤醒已于 2026-12-06 补充，见 2.2。本文件是实施依据；改需求先改本文件再改代码。
+> 状态：已与作者确认（2026-10-22）；v1.1.0 后台观看与编程式唤醒已于 2026-12-06 补充，见 2.2；v1.2.0 任务留档 / 取消 / 泄露过滤 / WebUI 任务页已于 2026-12-07 补充，见 2.3。本文件是实施依据；改需求先改本文件再改代码。
 
 ## 1. 定位
 
@@ -16,7 +16,7 @@ B 站内容「感知器官」插件：**子代理（眼睛）在隔离上下文�
 | 方式 | 规则 |
 | --- | --- |
 | 链接/视频提示 | 消息本身或引用消息含 B站链接（BV/av/短链/完整链接/小程序卡片）或聊天视频文件时，在 LLM 请求前注入临时提示（`extra_user_content_parts`），由模型自主决定是否调用 `bilibili_watch` / `bilibili_video`；不强制触发 |
-| 指令 | `/看视频 <链接/BV>`（可回复/引用带链接或卡片的消息）、`/看主页 <UID/链接/用户名>`；`/看视频` 派发后台观看并立即回复开始提示（ack，不登记同步待办），`/看主页` 仍是快速同步查询 |
+| 指令 | `/看视频 <链接/BV>`（可回复/引用带链接或卡片的消息）、`/看主页 <UID/链接/用户名>`、`/取消观看`（别名 `bcancel`，取消当前会话排队/观看中的任务）；`/看视频` 派发后台观看并立即回复开始提示（ack，不登记同步待办），`/看主页` 仍是快速同步查询 |
 | 总开关 | `nl_trigger_enabled`（WebUI 文案「链接/视频提示」）：false 时不注入链接/视频提示，模型仍可主动调用工具；`/看视频`、`/看主页` 不受影响（重载生效） |
 
 - 同一消息既有视频链接又有 UP 意图 → 视频优先。
@@ -24,7 +24,7 @@ B 站内容「感知器官」插件：**子代理（眼睛）在隔离上下文�
 - 默认只看 P1；链接带 `p=` 看指定分 P。
 - 引用消息里的文本链接、短链、BV 号、小程序卡片都参与识别。
 - 提示明确要求模型不要直接抓取 B站页面/短链（会 404 或风控）。
-- 主模型工具 `bilibili_watch` / `bilibili_video` 调用后为异步派发：插件立即返回“已派发”，观看完成后通过 `AgentWakeupEvent` 唤醒主模型（旧版 AstrBot 退回同步，见 2.2 与 8）。
+- 主模型工具 `bilibili_watch` / `bilibili_video` 调用后为异步派发：插件立即返回“已派发”，观看完成后通过 `AgentWakeupEvent` 唤醒主模型（旧版 AstrBot 退回同步，见 2.2 与 8）；取消用 `bilibili_cancel_watch` / `/取消观看`，语义见 2.3。
 
 ### 2.1 2026-11 触发契约调整（v1.0.0）
 
@@ -49,6 +49,62 @@ B 站内容「感知器官」插件：**子代理（眼睛）在隔离上下文�
 - 子代理超时默认值放开：`subagent_timeout` 300、`enhanced_subagent_timeout` 600、`extreme_subagent_timeout` 600；后台 job 的 `_digest` / OCR 预算不再按 285s 压缩，同步回退路径仍保留压缩；
 - 兼容：后台观看 + 编程式唤醒需要 AstrBot 4.30+；4.29.3 等旧版自动退回旧同步观看（工具内等待、指令登记 pending），不会崩；测试新增后台调度/唤醒用例，删除 `tests/test_waiting.py`，CI 改为 4.29.3 + 4.30.2 双矩阵。
 
+### 2.3 2026-12 任务留档、取消与泄露过滤（v1.2.0）
+
+**任务状态机**（主链路 `queued → running → succeeded / failed / cancelled`；`rejected` / `duplicate` 在派发阶段直接落终态；`interrupted` 只在载入时产生）：
+
+| 状态 | 进入时机 | 记录字段 / 说明 |
+| --- | --- | --- |
+| `queued` | 派发成功但并发已满、进入队列 | `queue_position`、`created`；worker 取到后转 `running` |
+| `running` | worker 开始执行 | 写 `started` 与阶段（读取视频信息 / 取评论 / 截帧 / 子代理整理 …） |
+| `succeeded` | 子代理产出笔记并完成唤醒 | `finished`、`duration`、`wake_ok`、`note_available`、`frames` |
+| `failed` | 超时、子代理失败或异常 | `error` = `timeout` / `subagent_failed` / 异常类名；仍唤醒主模型说明没看成 |
+| `cancelled` | 工具 / 指令 / WebUI 取消，或插件关闭收尾 | `cancel_by`（`model` / `user` / `webui` / `close`）、`cancel_reason`、`cancelled_at` |
+| `rejected` | `background_busy_policy=reject` 并发满，或 queue 超过 `background_queue_limit` | `reason` = `busy` / `queue_full`，不创建运行期任务 |
+| `duplicate` | 同会话同 kind+label 的 `queued`/`running` 任务已存在 | 只在原记录上累加 `duplicate_hits`，不新建 |
+| `interrupted` | 插件重载载入时由旧的 `queued`/`running` 改写 | `error=plugin_restart`、`stage=已中断`，终态 |
+
+**TaskStore 落盘与上限**（`eyes_tasks.TaskStore`）：
+
+- 单文件 JSON：`data/tasks/watch_tasks.json`（`version` / `updated` / `records`）；先写 `.json.tmp` 再 `replace` 原子替换，写盘失败只 `logger.warning`，不影响观看主流程；
+- 上限 `max_records=300`（最小 20）、保留 `keep_days=14`；`prune()` 先按 `finished`/`created` 删过期终态记录，再按数量从旧到新删终态记录，`queued`/`running` 永不自动删；
+- 记录字段走 `_PUBLIC_FIELDS` 白名单（`task_id`/`kind`/`label`/`bvid`/`page`/`title`/`up_name`/`umo`/`source`/`status`/`stage`/`mode`/`created`/`started`/`finished`/`duration`/`queue_position`/`error`/`reason`/`wake_ok`/`note_available`/`transcript_available`/`frames`/`ignored`/`context_chars`/`duplicate_hits`/`cancel_by`/`cancel_reason`/`cancelled_at`/`progress`），聊天上下文另存 600 字预览，不落笔记正文与凭据；
+- `load()` 在插件启动/重载时把旧的 `queued`/`running` 改成 `interrupted`（`error=plugin_restart`），所以重载后不会再出现“后台明明派发了却查不到记录”。
+
+**取消语义**：
+
+- 入口：模型工具 `bilibili_cancel_watch(task_id="", reason="")`、用户指令 `/取消观看`（别名 `bcancel`）、WebAPI `POST tasks/cancel`；
+- 作用范围：`task_id` 为空时按 `umo` 取消该会话所有 `queued`/`running` 任务（指令与工具都带当前会话 umo）；
+- 排队中：直接标 `cancelled` 并出队，worker 取到会跳过；
+- 观看中：对运行期协程 `cancel()`，中断其子任务；worker 本身不退出，也不影响其它任务；
+- 取消后**不唤醒**主模型（`CancelledError` 分支直接收尾，不调用 `_wake`），但必然留下一条 `cancelled` 记录，含取消原因与取消者 `model` / `user` / `webui`；
+- 没有可取消任务时返回 `cancelled=0` 与说明；AstrBot 4.29.3 没有后台任务管理器，工具/指令回复“当前版本没有后台观看任务，无需取消”。
+
+**`on_decorating_result` 过滤规则**：
+
+- `main.BilibiliEyesPlugin.on_decorating_result`（`@filter.on_decorating_result(priority=800)`）在发送前遍历结果 chain 里的文本组件；
+- `LEAK_PATTERNS` 删三类片段：① `[...]` / `【...】` / `(...)` 里含 `bilibili_watch` 等工具名的片段；② 括号内含「已派发」的片段；③ 括号内含「后台任务 / 子智能体 / 后台子代理 / 请求已派发 / 结果回传 / 结果回来我再看」的片段；
+- 清理后压缩连续空格（2+ → 1）与连续空行（3+ → 2），内容确有变化才写日志 `[B站之眼] 清理内部提示泄露：umo=...`；
+- 整条消息只剩空文本时直接 `chain.clear()` 丢弃该条消息；正常回复不受影响。
+
+**任务 WebAPI 契约**：统一前缀 `/astrbot_plugin_bilibili_eyes/`，成功为 `{"success": true, ...}`，失败为 `{"success": false, "error": "..."}` + HTTP 状态码。
+
+| 方法 | 路径 | 参数 | 返回字段 |
+| --- | --- | --- | --- |
+| GET | `tasks` | `status`（逗号分隔，空 = 全部）、`limit`（1~300，默认 80）、`offset`（默认 0）、`q`（标题 / BV / 会话 / 任务 ID / UP 名）、`umo` | `rows`、`total`、`counts`（各状态计数 + `total`）、`background`（运行期快照：并发 / 排队 / 策略）、`status_labels` |
+| GET | `task` | `task_id`（必填） | `task`（记录 + `chat_context`）、`note`（`core`/`other`/`meta`/`created`，无笔记为 `null`）、`transcript`（`tracks`/`official_count`/`asr_count`，无原文为 `null`）；缺少 `task_id` 400、记录不存在 404、管理器不可用 503 |
+| POST | `tasks/cancel` | JSON `task_id` 或 `umo`，可选 `reason`（默认「WebUI 手动取消」） | `cancelled`、`message`、`tasks` |
+| POST | `tasks/clear` | JSON `status`（字符串或数组，缺省 = 终态记录） | `removed`、`message`；`queued`/`running` 不清 |
+
+原有 `videos` / `video` / `transcript` 接口保留，列表页改读 `tasks`。
+
+**WebUI 任务页**：
+
+- 左侧导航：概览 / 登录 / **任务** / 11 组配置 / 缓存 / 诊断；「视频记录」「原文检索」两个入口合并进「任务」，概览页「最近观看」改为「最近任务」；
+- 任务页：顶部统计（正在观看、排队中、今日完成 / 累计完成、今日失败 / 累计失败、已取消）、状态筛选（全部/正在观看/排队中/已完成/失败/已取消/已拒收/重复/已中断）、搜索、5 秒自动轮询、任务表格（状态/标题/类型/BV/来源/会话/派发时间/耗时/阶段/操作）、行内「详情」「取消」；
+- 任务详情：任务元信息、阶段时间线、聊天上下文，以及「核心笔记 / 其他客观内容 / 帧预算 / 原文检索」标签；
+- `metadata.yaml` 新增 `views:`（`name: pluginCenter`、`title: B站之眼控制台`、`description`、`target: plugin_page`）：AstrBot 4.30+ 的插件页标签用 `title`，4.29.x 没有该字段、仍显示目录名 `pluginCenter`；`pages/pluginCenter/_page.json` 标题同步为「B站之眼控制台」（当前 AstrBot 不读取该文件，仅保留）。
+
 ## 3. 功能清单
 
 | 编号 | 功能 |
@@ -71,6 +127,8 @@ B 站内容「感知器官」插件：**子代理（眼睛）在隔离上下文�
 | F16 | 防提示注入（素材边界标签） |
 | F17 | 静默时段插件兼容（不绕过其拦截） |
 | F18 | 聊天视频文件分析（私聊直接发送 / 群聊引用消息；内嵌字幕 OCR、ASR、画面；`LOCAL_` 伪 BVID） |
+| F19 | 后台任务留档与取消（`TaskStore` 写 `data/tasks/watch_tasks.json`，上限 300 条 / 14 天；重载标记中断；`bilibili_cancel_watch` / `/取消观看`，不唤醒、留档） |
+| F20 | 派发提示泄露过滤（`on_decorating_result` + `LEAK_PATTERNS`）与 WebUI 任务页 / 任务 WebAPI（`tasks`、`task`、`tasks/cancel`、`tasks/clear`） |
 
 ## 4. 子代理输入与输出
 
@@ -172,6 +230,8 @@ B 站内容「感知器官」插件：**子代理（眼睛）在隔离上下文�
 | `background_heartbeat_notice` | bool | false | 是否向会话发心跳提示（默认只写日志） |
 | `background_notice_template` | text | `还在看…已经看了 {elapsed}（{stage}）` | 支持 `{elapsed}`/`{stage}`/`{title}`/`{bv}` |
 
+v1.2.0 未新增配置项：任务记录上限 300 条、保留 14 天是 `TaskStore` 的固定值，取消不需要额外开关。
+
 ### 5.6 其它
 
 | 配置 | 类型 | 默认 | 说明 |
@@ -190,7 +250,7 @@ B 站内容「感知器官」插件：**子代理（眼睛）在隔离上下文�
 
 ## 6. 关键流程
 
-### 6.1 看视频（v1.1.0 起为后台派发 + 唤醒）
+### 6.1 看视频（v1.1.0 起为后台派发 + 唤醒；v1.2.0 起留档 + 可取消，见 2.3）
 
 1. 派发：主模型调用 `bilibili_watch` / `bilibili_video`，或用户发 `/看视频`；插件做额度/限流检查后登记后台任务并立即返回（工具回“已派发/排队”，指令回 ack）；
 2. 后台任务识别 BV / P / 多链接（派发时已完成并发/排队/去重检查）；
@@ -212,6 +272,9 @@ B 站内容「感知器官」插件：**子代理（眼睛）在隔离上下文�
 - 后台 worker 执行任务，`background_timeout_seconds` 兜底；心跳按 `background_heartbeat_seconds` 写日志，`background_heartbeat_notice` 开启时按模板向会话发提示；
 - 完成后以 `AgentWakeupEvent(prompt=成功/失败 prompt, source_event=触发事件)` 入同一会话事件队列唤醒主模型；唤醒失败则退化为直接发一条说明；
 - 旧版 AstrBot 无编程式唤醒 API：工具/指令退回同步管线（工具内等待、指令登记 pending），行为与旧版同步观看一致。
+- 派发/排队/完成/失败/取消/拒收都经 `TaskStore` 落 `data/tasks/watch_tasks.json`（上限 300 条 / 14 天），插件重载把残留 `queued`/`running` 标为 `interrupted`；
+- 取消：`bilibili_cancel_watch` / `/取消观看` / `POST tasks/cancel` → 排队出队、运行中中断子任务、不唤醒主模型但留 `cancelled` 记录；
+- 发送前由 `on_decorating_result` 清理模型照抄的内部提示（详见 2.3）。
 
 ### 6.4 追问
 
@@ -237,6 +300,9 @@ B 站内容「感知器官」插件：**子代理（眼睛）在隔离上下文�
 - AstrBot `>=4.16,<5`（`llm_generate` 4.5.7+；`CallToolResult`/`ImageContent` 见 4.29 验证）；
 - 后台观看 + 编程式唤醒需要 AstrBot 4.30+ 的 `AgentWakeupEvent`（`astrbot.core.platform.agent_wakeup_event`）；4.29.3 等旧版自动退回同步观看，不会崩；
 - 视觉能力按 provider `modalities` 判断；无视觉则文本模式；
+- WebUI 标签标题依赖 `metadata.yaml` 的 `views` 字段：AstrBot 4.30+ 显示「B站之眼控制台」，4.29.x 无该字段、标签仍显示目录名 `pluginCenter`；
+- 取消：4.30+ 取消后台任务；4.29.3 没有后台任务管理器，`bilibili_cancel_watch` / `/取消观看` 回复“当前版本没有后台观看任务，无需取消”；
+- 任务记录是本地 JSON（`data/tasks/`），无新增依赖，可随时删除，不影响笔记/原文缓存；
 - 与静默时段插件共存：其拦截优先，本插件不绕过。
 
 ## 9. 实现顺序
@@ -258,6 +324,9 @@ B 站内容「感知器官」插件：**子代理（眼睛）在隔离上下文�
 - 观看完成后结果 + 触发时的聊天上下文自动回传并唤醒主模型，由主模型用自己的语气回复；用户已转话题时先回应结果再接当前话题；
 - 同一会话重复派发同一视频 → 去重提示；并发满/排队超限按策略提示或拒收，不产生重复任务；
 - 后台任务超时/失败 → 唤醒主模型说明没看成，不编造内容；
+- 任务页能看到每条派发的状态（排队中/正在观看/已完成/失败原因）与阶段时间线；插件重载后未完成任务显示「已中断」；
+- 取消任务后不再收到该任务的唤醒消息，但任务页留下一条含取消原因与取消者的「已取消」记录；
+- 模型回复里不再出现 `[bilibili_watch ...]` 之类内部提示（日志可见 `[B站之眼] 清理内部提示泄露`）；
 - 旧版 AstrBot（无编程式唤醒）→ 退回同步观看，不崩；
 - 多链接 → 回复中说明只看了第一个；
 - UP 用户名歧义 → 给出候选并请用户给 UID；

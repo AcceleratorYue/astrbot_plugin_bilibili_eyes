@@ -1,5 +1,35 @@
 # Changelog
 
+## 1.2.0 (2026-12-07)
+
+1.2.0：后台观看补上“可查、可取消、不泄露”，WebUI 把「视频记录」「原文检索」合并成「任务」页。每次派发/排队/观看/完成/失败/取消/拒收都会落盘留档；模型与用户都能取消任务；模型照抄进正文的内部提示会在发送前清掉；AstrBot 4.30+ 的插件页标签不再显示英文目录名。
+
+### 新增
+- 新增 `eyes_tasks.py`（`TaskStore`）：把派发/排队/观看/完成/失败/取消/拒收都写进 `data/tasks/watch_tasks.json`，上限 300 条、保留 14 天；写盘失败只记日志、不影响主流程，记录只保留白名单字段与 600 字聊天上下文预览，不存笔记正文与凭据；
+- 插件重载时，上次没跑完的 `queued` / `running` 记录自动改写成 `interrupted`（「已中断」，`error=plugin_restart`），不再出现“后台明明派发了却查不到记录”；
+- 新增模型工具 `bilibili_cancel_watch`（`task_id` 可选、`reason` 可选）：不填 `task_id` 就取消当前会话所有排队/观看中的任务；
+- 新增用户指令 `/取消观看`（别名 `bcancel`）：回复取消了几个任务，没有可取消任务时直接说明；
+- 新增 WebAPI（都在 `/astrbot_plugin_bilibili_eyes/` 插件命名空间下）：`GET tasks`（`status`/`limit`/`offset`/`q`/`umo` → `rows`/`total`/`counts`/`background`/`status_labels`）、`GET task`（`task_id` → `task`/`note`/`transcript`）、`POST tasks/cancel`（`task_id` 或 `umo`）、`POST tasks/clear`（按状态清理记录）；原有 `videos` / `video` / `transcript` 接口保留；
+- 新增 WebUI「任务」页：顶部统计（正在观看/排队中/今日完成/今日失败/已取消）、状态筛选（全部/正在观看/排队中/已完成/失败/已取消/已拒收/重复/已中断）、搜索、5 秒自动轮询、任务表格（状态/标题/类型/BV/来源/会话/派发时间/耗时/阶段/操作），行内「详情」与「取消」按钮；
+- 新增任务详情页：任务元信息、阶段时间线、聊天上下文，以及可切换的「核心笔记 / 其他客观内容 / 帧预算 / 原文检索」标签；
+- `metadata.yaml` 新增 `views:` 声明（`name: pluginCenter`、`title: B站之眼控制台`、`description`、`target: plugin_page`），AstrBot 4.30+ 的插件页标签不再显示英文目录名 `pluginCenter`；
+- 版本号升到 1.2.0：`metadata.yaml` 与 `plugin_api/api.py` 的 status / overview 都是 1.2.0，插件加载日志为 `插件 v1.2.0 已加载`。
+
+### 修复
+- 修复派发提示泄露：新增 `on_decorating_result`（priority 800）发送前过滤，用 `LEAK_PATTERNS` 删掉模型照抄进正文的内部提示（如 `[bilibili_watch 请求已派发，结果回来我再看看内容]`）；整条都是这类提示时丢弃该条消息，并记日志 `[B站之眼] 清理内部提示泄露`；
+- `bilibili_watch` / `bilibili_video` 的工具结果里明确要求“回复里不要出现工具名、任务号或「请求已派发」这类内部字样”；链接提示补上“要看的唯一方式是真正调用工具，不要只在回复里写已派发”；
+- WebUI 左侧导航删除「视频记录」「原文检索」，合并成「任务」页；概览页「最近观看」改成「最近任务」；`pages/pluginCenter/_page.json` 标题同步改成「B站之眼控制台」（该文件在当前 AstrBot 里不被读取，只是保留）；
+- WebUI 标签名：AstrBot 4.29.x 没有 `views` 标题字段，标签仍显示目录名 `pluginCenter`，属已知兼容限制（4.30+ 正常显示「B站之眼控制台」）。
+
+### 变更
+- 取消语义：排队中的任务直接出队（worker 取到会跳过）；正在观看的任务中断其子任务，worker 不受影响；取消后**不唤醒**主模型，但会留下一条「已取消」记录，含取消原因与取消者（`model` / `user` / `webui`）；
+- 兼容性不变：AstrBot 4.30+ 走后台观看 + 唤醒；4.29.3 没有编程式唤醒 API，自动退回同步观看，`bilibili_cancel_watch` 在这种版本回复“当前版本没有后台观看任务，无需取消”；
+- 升级提示：`data/tasks/` 是新目录，只放任务记录，可随时删除，不影响笔记/原文缓存；11 个配置板块与既有配置项不变。
+
+### 测试
+- 新增 `tests/test_offline.py` 用例：`TaskStore` 生命周期（落盘、重载把未完成任务标为已中断、取消留档、检索与清理）、后台取消与任务记录（排队出队、运行中中断、不唤醒主模型、worker 存活）、`on_decorating_result` 泄露过滤（清理片段、整条丢弃、正常消息不动）；
+- CI 仍为双矩阵：AstrBot 4.29.3（验证同步回退路径）+ 4.30.2（验证后台观看/编程式唤醒路径）。
+
 ## 1.1.0 (2026-12-06)
 
 1.1.0：看视频改为“后台子智能体 + 完成后唤醒主模型”。主模型或 `/看视频` 派发任务后立即返回，观看期间可以继续聊天；完成后结果和触发时的聊天上下文一起回传给主模型。旧的阻塞观看与等待提示机制整体删除。

@@ -24,7 +24,7 @@ if str(PLUGIN_DIR) not in sys.path:
 
 # AstrBot 热重载通常只重新 import main，子模块会留在 sys.modules 里，
 # 导致代码更新后仍跑到旧的 eyes_client/eyes_subagent。这里先清掉再导入。
-for _module_name in ("eyes_wbi", "eyes_client", "eyes_subagent", "eyes_cache", "eyes_card", "eyes_audio", "eyes_clean", "eyes_enhanced", "eyes_extreme", "eyes_transcript", "eyes_auth", "eyes_background", "plugin_api", "plugin_api.api", "plugin_api.settings_spec"):
+for _module_name in ("eyes_wbi", "eyes_client", "eyes_subagent", "eyes_cache", "eyes_card", "eyes_audio", "eyes_clean", "eyes_enhanced", "eyes_extreme", "eyes_transcript", "eyes_auth", "eyes_background", "eyes_tasks", "plugin_api", "plugin_api.api", "plugin_api.settings_spec"):
     sys.modules.pop(_module_name, None)
 
 from astrbot.api import logger
@@ -41,6 +41,7 @@ except ImportError:  # 老版本 AstrBot 没有视频消息组件
 
 import eyes_audio
 import eyes_background as bg
+import eyes_tasks as ets
 import eyes_clean as ec
 import eyes_client as bc
 import eyes_enhanced as ee
@@ -58,6 +59,7 @@ LOG = "[B站之眼]"
 TOOL_NAMES = (
     "bilibili_watch",
     "bilibili_video",
+    "bilibili_cancel_watch",
     "bilibili_up",
     "bilibili_ask",
     "bilibili_frame",
@@ -71,6 +73,19 @@ FOLLOWUP_RE = re.compile(
     r"发布时间|投稿|UP主|up主|主页|看了什么|讲了什么)"
 )
 FOLLOWUP_TTL_SECONDS = 30 * 60
+# 模型偶尔会把工具结果里的内部提示当正文发出去（如「[bilibili_watch 请求已派发…]」）。
+# 发送前把这些片段清掉；整条都是内部提示时直接丢弃这条消息。
+LEAK_PATTERNS = (
+    re.compile(
+        r"[\[【(（]\s*bilibili_(?:watch|video|cancel_watch|up|ask|frame|transcript)[^\]】)）]{0,100}[\]】)）]"
+    ),
+    re.compile(r"[\[【(（]\s*[^\[\]【】()（）]{0,20}已派发[^\]】)）]{0,100}[\]】)）]"),
+    re.compile(
+        r"[\[【(（][^\[\]【】()（）]{0,40}"
+        r"(?:后台任务|子智能体|后台子代理|请求已派发|结果回传|结果回来我再看)"
+        r"[^\]】)）]{0,60}[\]】)）]"
+    ),
+)
 VIDEO_RESULT_TTL_SECONDS = 120
 CACHE_VERSION = "6"
 OCR_VERSION = "3"
@@ -549,6 +564,8 @@ def render_trigger_hint(link_refs: list[dict], videos: list[dict]) -> str:
                 "bvid 参数直接填上面的链接或 BV 号（要指定分P时把 ?p=3 一起带上）。",
                 "不要自己用其它方式直接抓取 B 站页面或短链：站外直连会 404 或触发风控。",
                 "如果用户只是分享链接、并不需要你看内容，可以不调用工具，按普通聊天回应。",
+                "要看的唯一方式是真正调用工具 bilibili_watch；"
+                "不要只在回复里写「已派发/我去看」而不调用——那等于没派发。",
                 "</bilibili_link_hint>",
             ]
         )
@@ -592,6 +609,7 @@ class BilibiliEyesPlugin(Star):
         self._pending: dict[str, dict] = {}
         self._transcripts = None
         self._local_store_lock = threading.Lock()
+        self._task_store = ets.TaskStore(self._data_dir() / "tasks")
         self._watchers = bg.BackgroundWatchManager(self)
         self._credentials = auth.CredentialManager(self._data_dir())
         self._qr_login = auth.BiliQrLoginService(
@@ -600,7 +618,7 @@ class BilibiliEyesPlugin(Star):
         self.plugin_web_api = PluginWebApi(self)
         self._sessdata_warned: set[str] = set()
         self._account_cache: tuple[float, dict] | None = None
-        logger.info(f"{LOG} 插件 v1.1.0 已加载")
+        logger.info(f"{LOG} 插件 v1.2.0 已加载")
 
     async def initialize(self) -> None:
         self._migrate_grouped_config()
@@ -1010,6 +1028,7 @@ class BilibiliEyesPlugin(Star):
         label: str,
         payload: dict,
         ignored: int = 0,
+        source: str = "tool",
     ) -> dict:
         context_text = await self._capture_trigger_context(event)
         return await self._watchers.dispatch(
@@ -1025,6 +1044,7 @@ class BilibiliEyesPlugin(Star):
             on_success=lambda material, digest: self._remember_session_video(
                 event, material, digest
             ),
+            source=source,
         )
 
     async def _background_watch_runner(self, task):
@@ -1048,11 +1068,13 @@ class BilibiliEyesPlugin(Star):
                 f"已把{what}加入后台观看队列（前面还有 {ahead} 个任务）。"
                 "观看完成后结果会自动回传给你；现在先用你自己的话简短回应用户，"
                 "不要编造视频内容，也不要重复调用工具。"
+                "回复里不要出现工具名、任务号或「请求已派发」这类内部字样。"
             )
         return (
             f"已把{what}交给后台子智能体观看，完成后结果会自动回传给你。"
             "现在先用你自己的话简短回应用户（例如告诉对方你去看），"
             "不要编造视频内容，也不要重复调用工具。"
+            "回复里不要出现工具名、任务号或「请求已派发」这类内部字样。"
         )
 
     @staticmethod
@@ -1060,6 +1082,7 @@ class BilibiliEyesPlugin(Star):
         return (
             "这个视频已经在后台观看/排队了，结果完成后会自动回传给你。"
             "现在先用你自己的话简短回应用户，不要重复调用工具，也不要编造内容。"
+            "回复里不要出现工具名、任务号或「请求已派发」这类内部字样。"
         )
 
     @staticmethod
@@ -1296,6 +1319,46 @@ class BilibiliEyesPlugin(Star):
         finally:
             self._active.pop(umo, None)
 
+    @filter.on_decorating_result(priority=800)
+    async def on_decorating_result(self, event: AstrMessageEvent):
+        """发送前清掉模型照抄的内部提示（v1.2.0）。"""
+
+        try:
+            result = event.get_result()
+        except Exception:
+            return
+        if result is None:
+            return
+        chain = getattr(result, "chain", None) or []
+        changed = False
+        for component in chain:
+            text = getattr(component, "text", None)
+            if not isinstance(text, str) or not text:
+                continue
+            cleaned = text
+            for pattern in LEAK_PATTERNS:
+                cleaned = pattern.sub("", cleaned)
+            cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+            cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+            if cleaned != text.strip():
+                changed = True
+                try:
+                    component.text = cleaned
+                except Exception:
+                    pass
+        if not changed:
+            return
+        remaining = "".join(
+            str(getattr(component, "text", "") or "") for component in chain
+        ).strip()
+        logger.info(f"{LOG} 清理内部提示泄露：umo={event.unified_msg_origin}")
+        if remaining:
+            return
+        try:
+            chain.clear()
+        except Exception:
+            pass
+
     # -- 命令 ---------------------------------------------------------
 
     @filter.command("看视频", alias=["bwatch"])
@@ -1333,6 +1396,7 @@ class BilibiliEyesPlugin(Star):
                 label=refs[0],
                 payload={"ref": refs[0], "page": page, "ignored": ignored},
                 ignored=ignored,
+                source="command",
             )
             if dispatch.get("ok"):
                 self._quota_consume(event)
@@ -1371,6 +1435,24 @@ class BilibiliEyesPlugin(Star):
             "message_id": self._event_message_id(event),
             "created": time.time(),
         }
+
+    @filter.command("取消观看", alias=["bcancel"])
+    async def cmd_cancel_watch(self, event: AstrMessageEvent):
+        if not self._watchers.available():
+            await self._reply_now(event, "当前 AstrBot 版本没有后台观看任务，无需取消。")
+            return
+        result = self._watchers.cancel(
+            umo=event.unified_msg_origin,
+            reason="用户指令取消",
+            by="user",
+        )
+        if not result.get("cancelled"):
+            await self._reply_now(event, "当前没有在排队或观看中的视频。")
+            return
+        labels = "、".join(
+            str(item.get("label") or item.get("task_id") or "") for item in result["tasks"]
+        )
+        await self._reply_now(event, f"已取消 {result['cancelled']} 个观看任务：{labels}")
 
     @filter.command("看主页", alias=["bup"])
     async def cmd_up(self, event: AstrMessageEvent):
@@ -1618,6 +1700,41 @@ class BilibiliEyesPlugin(Star):
         from mcp.types import CallToolResult, TextContent
 
         return CallToolResult(content=[TextContent(type="text", text=str(text or ""))])
+
+    @filter.llm_tool(name="bilibili_cancel_watch")
+    async def tool_cancel_watch(self, event: AstrMessageEvent, task_id: str = "", reason: str = ""):
+        """取消还没看完的后台观看任务。
+
+        什么时候调用：
+        - 用户说“不用看了”“别看了”“取消刚才那个”“先停了”；
+        - 你发现派发错了视频（比如链接不对）需要立刻停掉。
+        调用后后台会真的终止（排队中的直接出队，正在看的会中断），记录里保留
+        一条“已取消”；不需要再调用 bilibili_watch。
+
+        Args:
+            task_id(string): 可选；不填则取消当前会话所有排队/观看中的任务
+            reason(string): 可选；记进任务记录的原因，如“用户说不用看了”
+        """
+
+        if not self._watchers.available():
+            return self._text_tool_result("当前 AstrBot 版本没有后台观看任务，无需取消。")
+        result = self._watchers.cancel(
+            task_id=str(task_id or "").strip(),
+            umo=event.unified_msg_origin,
+            reason=str(reason or "用户取消").strip() or "用户取消",
+            by="model",
+        )
+        if not result.get("cancelled"):
+            return self._text_tool_result(
+                "当前没有在排队或观看中的任务。用你自己的话告诉用户不需要取消。"
+            )
+        labels = "、".join(
+            str(item.get("label") or item.get("task_id") or "") for item in result["tasks"]
+        )
+        return self._text_tool_result(
+            f"已取消 {result['cancelled']} 个后台观看任务（{labels}）。"
+            "用你自己的话简短告诉用户已经停了；不要编造视频内容，也不要再调用观看工具。"
+        )
 
     @filter.llm_tool(name="bilibili_watch")
     async def tool_watch(self, event: AstrMessageEvent, bvid: str):

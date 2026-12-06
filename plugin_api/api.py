@@ -19,10 +19,12 @@ from quart import jsonify, request
 
 try:
     import eyes_subagent as sa
+    import eyes_tasks as ets
     import eyes_transcript as et
     from . import settings_spec
 except ImportError:  # pragma: no cover - 直接运行测试时
     from .. import eyes_subagent as sa  # type: ignore
+    from .. import eyes_tasks as ets  # type: ignore
     from .. import eyes_transcript as et  # type: ignore
     from ..plugin_api import settings_spec  # type: ignore
 
@@ -45,6 +47,10 @@ class PluginWebApi:
             ("login/logout", self.login_logout, ["POST"], "清除扫码凭据"),
             ("cache", self.cache_summary, ["GET"], "缓存统计"),
             ("videos", self.videos, ["GET"], "最近视频记录"),
+            ("tasks", self.tasks, ["GET"], "后台观看任务列表"),
+            ("task", self.task_detail, ["GET"], "后台观看任务详情"),
+            ("tasks/cancel", self.tasks_cancel, ["POST"], "取消后台观看任务"),
+            ("tasks/clear", self.tasks_clear, ["POST"], "清理后台任务记录"),
             ("video", self.video_detail, ["GET"], "视频笔记详情"),
             ("transcript", self.transcript, ["GET"], "原文检索"),
             ("cache-summary", self.cache_summary, ["GET"], "缓存统计"),
@@ -316,7 +322,7 @@ class PluginWebApi:
                 pass
             return self._ok(
                 status={
-                    "version": "1.1.0",
+                    "version": "1.2.0",
                     "plugin_name": "astrbot_plugin_bilibili_eyes",
                     "data_dir": str(self._data_dir()),
                     "login": {**login, "account": account},
@@ -495,7 +501,7 @@ class PluginWebApi:
             last = videos[0] if videos else None
             return self._ok(
                 overview={
-                    "version": "1.1.0",
+                    "version": "1.2.0",
                     "enabled": self.plugin._bool_opt("enabled"),
                     "video_mode": self.plugin._video_mode(),
                     "last_video": last,
@@ -512,6 +518,150 @@ class PluginWebApi:
             )
         except Exception as exc:
             return self._error(f"读取概览失败：{type(exc).__name__}", 500)
+
+    def _watchers_obj(self):
+        return getattr(self.plugin, "_watchers", None)
+
+    @staticmethod
+    def _status_filter(raw: str) -> list[str] | None:
+        items = [
+            part.strip()
+            for part in str(raw or "").replace("|", ",").split(",")
+            if part.strip()
+        ]
+        return items or None
+
+    async def tasks(self):
+        watchers = self._watchers_obj()
+        if watchers is None:
+            return self._error("后台任务管理器不可用", 503)
+        try:
+            limit = self._int(request.args.get("limit", "80"), 80, 1, 300)
+            offset = self._int(request.args.get("offset", "0"), 0, 0, 100000)
+            data = watchers.task_list(
+                statuses=self._status_filter(request.args.get("status", "")),
+                limit=limit,
+                offset=offset,
+                query=str(request.args.get("q", "") or "").strip(),
+                umo=str(request.args.get("umo", "") or "").strip(),
+            )
+            return self._ok(
+                rows=data.get("rows") or [],
+                total=int(data.get("total") or 0),
+                counts=data.get("counts") or {},
+                background=watchers.snapshot(),
+                status_labels=ets.STATUS_LABELS,
+            )
+        except Exception as exc:
+            return self._error(f"读取任务列表失败：{type(exc).__name__}", 500)
+
+    async def task_detail(self):
+        watchers = self._watchers_obj()
+        if watchers is None:
+            return self._error("后台任务管理器不可用", 503)
+        task_id = str(request.args.get("task_id", "") or "").strip()
+        if not task_id:
+            return self._error("缺少 task_id")
+        try:
+            record = watchers.task_detail(task_id)
+        except Exception as exc:
+            return self._error(f"读取任务详情失败：{type(exc).__name__}", 500)
+        if not record:
+            return self._error("没有找到该任务（可能已被清理）", 404)
+        detail = {"task": record, "note": None, "transcript": None}
+        bvid = str(record.get("bvid") or "").strip()
+        page = int(record.get("page") or 1)
+        if bvid:
+            try:
+                note = await asyncio.to_thread(self._note_record, bvid, page)
+            except Exception:
+                note = None
+            if note:
+                digest = str(note.get("digest") or "")
+                core, other = sa.split_note_sections(digest) if digest else ("", "")
+                if digest and not core and not other:
+                    core = digest
+                detail["note"] = {
+                    "available": True,
+                    "core": core,
+                    "other": other,
+                    "meta": note.get("meta") or {},
+                    "created": note.get("created") or 0,
+                }
+            try:
+                doc = self.plugin._transcript_store().load(bvid, page)
+            except Exception:
+                doc = None
+            if doc:
+                detail["transcript"] = {
+                    "available": True,
+                    "title": doc.get("title") or "",
+                    "official_count": len(doc.get("official") or []),
+                    "asr_count": len(doc.get("asr") or []),
+                    "tracks": [
+                        {
+                            "lang": track.get("lang", ""),
+                            "lang_doc": track.get("lang_doc", ""),
+                            "origin": track.get("origin", "official"),
+                            "line_count": len(track.get("lines") or []),
+                        }
+                        for track in doc.get("tracks") or []
+                    ],
+                }
+        return self._ok(**detail)
+
+    async def tasks_cancel(self):
+        watchers = self._watchers_obj()
+        if watchers is None:
+            return self._error("后台任务管理器不可用", 503)
+        try:
+            payload = await request.get_json() or {}
+        except Exception:
+            payload = {}
+        if not isinstance(payload, dict):
+            return self._error("请求内容必须是对象")
+        task_id = str(payload.get("task_id") or "").strip()
+        umo = str(payload.get("umo") or "").strip()
+        reason = str(payload.get("reason") or "WebUI 手动取消").strip()
+        try:
+            result = watchers.cancel(
+                task_id=task_id, umo=umo, reason=reason, by="webui"
+            )
+        except Exception as exc:
+            return self._error(f"取消失败：{type(exc).__name__}", 500)
+        if not result.get("cancelled"):
+            return self._ok(
+                cancelled=0,
+                message=result.get("message") or "没有可取消的任务",
+                tasks=[],
+            )
+        return self._ok(
+            cancelled=int(result.get("cancelled") or 0),
+            message=f"已取消 {result.get('cancelled')} 个任务",
+            tasks=result.get("tasks") or [],
+        )
+
+    async def tasks_clear(self):
+        watchers = self._watchers_obj()
+        store = getattr(watchers, "store", None) if watchers is not None else None
+        if store is None:
+            return self._error("任务记录不可用", 503)
+        try:
+            payload = await request.get_json() or {}
+        except Exception:
+            payload = {}
+        statuses = None
+        if isinstance(payload, dict):
+            raw = payload.get("status")
+            if isinstance(raw, list):
+                statuses = [str(item).strip() for item in raw if str(item).strip()]
+            elif isinstance(raw, str) and raw.strip():
+                statuses = self._status_filter(raw)
+        try:
+            removed = store.clear(statuses)
+        except Exception as exc:
+            return self._error(f"清理失败：{type(exc).__name__}", 500)
+        return self._ok(removed=int(removed or 0), message=f"已清理 {removed} 条记录")
 
     async def videos(self):
         try:
