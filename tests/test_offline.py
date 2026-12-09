@@ -2224,6 +2224,8 @@ def test_background_cancel_and_records() -> None:
                 frames=2,
                 title="测试标题 BV1SLOW",
                 bvid="BV1SLOW",
+                up_name="测试UP",
+                mode="extreme",
             )
 
     class FakeEvent:
@@ -2309,6 +2311,9 @@ def test_background_cancel_and_records() -> None:
         assert store.get(third["task_id"])["status"] == "succeeded"
         assert store.get(third["task_id"])["wake_ok"] is True
         assert store.get(third["task_id"])["title"] == "测试标题 BV1SLOW", "结束前应补标题"
+        assert store.get(third["task_id"])["up_name"] == "测试UP", "应补 UP 名"
+        assert store.get(third["task_id"])["mode"] == "extreme", "应补观看模式"
+        assert store.get(third["task_id"])["frames"] == 2, "应补截帧数量"
         await manager.close()
 
     asyncio.run(run())

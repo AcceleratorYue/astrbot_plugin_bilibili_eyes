@@ -380,6 +380,10 @@ class Job:
     title: str = ""
     up: bool = False
     background: bool = False
+    # 任务记录要用的展示字段（WebUI 任务详情）：UP 名、观看模式、截帧数量。
+    up_name: str = ""
+    mode: str = ""
+    frames: int = 0
 
 
 def _fmt_elapsed(seconds: float) -> str:
@@ -2409,6 +2413,7 @@ class BilibiliEyesPlugin(Star):
         )
         job.bvid = bvid
         job.title = video.title
+        job.up_name = video.up_name
         material = bc.Material(video=video, local_video=path)
         material.official_status = "absent"
         if self._cache is not None:
@@ -2882,6 +2887,7 @@ class BilibiliEyesPlugin(Star):
         video = await self._run(client.get_video, ref, page)
         job.bvid = video.bvid
         job.title = video.title
+        job.up_name = video.up_name
         max_minutes = self._int_opt("max_duration_minutes", 90)
         if max_minutes > 0 and video.duration > max_minutes * 60:
             raise bc.BiliError("too_long", f"视频时长 {video.duration}s")
@@ -3110,6 +3116,11 @@ class BilibiliEyesPlugin(Star):
                         timeout=compress_timeout,
                         retries=self._int_opt("subagent_retries", 1),
                     )
+            # 任务记录：观看模式与截帧数量（增强/极致有 frame_layout，普通模式看 frames）
+            if job is not None:
+                job.mode = self._video_mode()
+                job.up_name = job.up_name or material.video.up_name
+                job.frames = len(material.frame_layout) or len(material.frames)
             if self._cache is not None:
                 self._cache.set(
                     material.video.bvid,
@@ -3117,6 +3128,7 @@ class BilibiliEyesPlugin(Star):
                     digest,
                     {
                         "title": material.video.title,
+                        "up_name": material.video.up_name,
                         "mode": self._video_mode(),
                         "local": bool(material.local_video),
                         "official_status": material.official_status,

@@ -576,6 +576,33 @@ class PluginWebApi:
                 note = await asyncio.to_thread(self._note_record, bvid, page)
             except Exception:
                 note = None
+            # 老记录没有 up_name（1.2.0 之前不落库）：第一次打开详情时补一次，
+            # 失败就算了，只试一次，避免 WebUI 反复打 B站接口。
+            if not record.get("up_name"):
+                tried = getattr(self, "_up_name_tried", None)
+                if tried is None:
+                    tried = set()
+                    self._up_name_tried = tried
+                if task_id not in tried:
+                    tried.add(task_id)
+                    try:
+                        info = await asyncio.wait_for(
+                            asyncio.to_thread(
+                                self.plugin._client().get_video, bvid, page
+                            ),
+                            timeout=8,
+                        )
+                        up_name = str(getattr(info, "up_name", "") or "").strip()
+                        if up_name:
+                            record["up_name"] = up_name
+                            store = getattr(watchers, "store", None)
+                            if store is not None:
+                                try:
+                                    store.update(task_id, up_name=up_name)
+                                except Exception:
+                                    pass
+                    except Exception:
+                        pass
             if note:
                 digest = str(note.get("digest") or "")
                 core, other = sa.split_note_sections(digest) if digest else ("", "")
@@ -588,6 +615,20 @@ class PluginWebApi:
                     "meta": note.get("meta") or {},
                     "created": note.get("created") or 0,
                 }
+                # 老记录（1.2.0 及以前）没有 mode/frames，用笔记缓存补齐，
+                # 免得任务详情页显示「未记录 / 0 张」。
+                meta = note.get("meta") or {}
+                if not record.get("title") and meta.get("title"):
+                    record["title"] = str(meta.get("title") or "")
+                if not record.get("up_name") and meta.get("up_name"):
+                    record["up_name"] = str(meta.get("up_name") or "")
+                if not record.get("mode") and meta.get("mode"):
+                    record["mode"] = str(meta.get("mode") or "")
+                if not record.get("frames") and meta.get("frames"):
+                    try:
+                        record["frames"] = int(meta.get("frames") or 0)
+                    except Exception:
+                        pass
             try:
                 doc = self.plugin._transcript_store().load(bvid, page)
             except Exception:

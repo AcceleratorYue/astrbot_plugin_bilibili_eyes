@@ -717,9 +717,15 @@ class BackgroundWatchManager:
     def _frames_of(task: WatchTask) -> int:
         job = getattr(task, "job", None)
         try:
-            return int(getattr(job, "frames", 0) or 0)
+            frames = int(getattr(job, "frames", 0) or 0)
         except Exception:
-            return 0
+            frames = 0
+        if not frames:
+            try:
+                frames = int(task.payload.get("frames") or 0)
+            except Exception:
+                frames = 0
+        return frames
 
     async def _finish_failure(self, task: WatchTask, reason: str) -> None:
         prompt = (
@@ -768,21 +774,36 @@ class BackgroundWatchManager:
             self._update_record(task, stage=stage)
 
     def _sync_job_record(self, task: WatchTask) -> None:
-        """结束前把标题/BV 补进记录，避免任务页只显示 BV。"""
+        """结束前把标题/BV/UP/模式/截帧数补进记录，任务详情页才有可读信息。"""
 
         job = getattr(task, "job", None)
+        if job is None:
+            return
         title = str(getattr(job, "title", "") or "").strip()
         bvid = str(getattr(job, "bvid", "") or "").strip()
+        up_name = str(getattr(job, "up_name", "") or "").strip()
+        mode = str(getattr(job, "mode", "") or "").strip()
+        try:
+            frames = int(getattr(job, "frames", 0) or 0)
+        except Exception:
+            frames = 0
         if title:
             task.payload["title"] = title
         if bvid:
             task.payload["bvid"] = bvid
-        if title or bvid:
-            self._update_record(
-                task,
-                title=title or task.payload.get("title") or "",
-                bvid=bvid or task.payload.get("bvid") or "",
-            )
+        fields: dict[str, Any] = {}
+        if title or task.payload.get("title"):
+            fields["title"] = title or str(task.payload.get("title") or "")
+        if bvid or task.payload.get("bvid"):
+            fields["bvid"] = bvid or str(task.payload.get("bvid") or "")
+        if up_name:
+            fields["up_name"] = up_name
+        if mode:
+            fields["mode"] = mode
+        if frames:
+            fields["frames"] = frames
+        if fields:
+            self._update_record(task, **fields)
 
     async def _heartbeat(self, task: WatchTask) -> None:
         interval = max(0, self._int_opt("background_heartbeat_seconds", 300))
