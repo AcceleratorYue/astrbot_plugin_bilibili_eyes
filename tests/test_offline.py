@@ -2361,6 +2361,100 @@ def test_leak_filter() -> None:
     print("✅ 发送前过滤：清掉 bilibili_watch 派发提示，正常回复不受影响")
 
 
+def test_wake_debounce_marker_and_retry() -> None:
+    """唤醒不能被去抖插件当普通群消息吞掉；被 stop 时要内部重试一次。"""
+
+    import eyes_background as background
+    from astrbot.core.platform.message_session import MessageSession
+    from astrbot.core.platform.platform_metadata import PlatformMetadata
+
+    if not background.BackgroundWatchManager.available():
+        print("⏭ 当前 AstrBot 没有编程式唤醒 API，跳过唤醒重试测试")
+        return
+
+    class FakeContext:
+        def __init__(self):
+            self.queue = asyncio.Queue()
+            self.sent = []
+
+        def get_event_queue(self):
+            return self.queue
+
+        async def send_message(self, session, chain):
+            self.sent.append(chain)
+            return True
+
+    class FakePlugin:
+        def __init__(self):
+            self.context = FakeContext()
+            self._task_store = None
+            self.config = {"background_heartbeat_seconds": 0}
+
+        def _opt(self, key, default=None):
+            return self.config.get(key, default)
+
+        def _bool_opt(self, key):
+            return bool(self.config.get(key, True))
+
+        def _int_opt(self, key, default=0):
+            return int(self.config.get(key, default))
+
+    platform_meta = PlatformMetadata(
+        name="aiocqhttp", id="aiocqhttp", description="fake"
+    )
+    session = MessageSession.from_str("aiocqhttp:GroupMessage:910170207")
+    original_retry = background.WAKE_RETRY_SECONDS
+    background.WAKE_RETRY_SECONDS = 0.02
+    try:
+
+        async def run():
+            plugin = FakePlugin()
+            manager = background.BackgroundWatchManager(plugin)
+            task = background.WatchTask(
+                task_id="wake-task",
+                kind="video",
+                label="BV1WAKE",
+                event=None,
+                umo="aiocqhttp:GroupMessage:910170207",
+                session=session,
+                platform_meta=platform_meta,
+                context_text="",
+                payload={"bvid": "BV1WAKE"},
+            )
+            assert await manager._wake(task, "PROMPT-BODY", ok=True)
+
+            first = plugin.context.queue.get_nowait()
+            assert first.get_extra(background.DEBOUNCE_INTERNAL_EXTRA) is True, (
+                "唤醒必须带内部标记，否则会被 send_gate 去抖合并掉"
+            )
+            extra = first.get_extra(background.WAKEUP_EXTRA_KEY)
+            assert extra["task_id"] == "wake-task"
+
+            # 正常进模型的唤醒：不重试
+            await asyncio.sleep(0.06)
+            assert plugin.context.queue.qsize() == 0, "未被打断的唤醒不应重试"
+
+            # 再发一次，模拟被其它插件 stop 掉
+            assert await manager._wake(task, "PROMPT-BODY-2", ok=True)
+            stopped = plugin.context.queue.get_nowait()
+            stopped.stop_event()
+            for _ in range(80):
+                if plugin.context.queue.qsize() >= 1:
+                    break
+                await asyncio.sleep(0.02)
+            assert plugin.context.queue.qsize() == 1, "被 stop 的唤醒应触发内部重试"
+            retry = plugin.context.queue.get_nowait()
+            retry_extra = retry.get_extra(background.WAKEUP_EXTRA_KEY)
+            assert retry_extra.get("retry") is True, retry_extra
+            assert retry.get_extra(background.DEBOUNCE_INTERNAL_EXTRA) is True
+            await manager.close()
+
+        asyncio.run(run())
+    finally:
+        background.WAKE_RETRY_SECONDS = original_retry
+    print("✅ 后台观看：唤醒带内部标记，被拦截时自动内部重试一次")
+
+
 def test_schema() -> None:
     grouped = json.loads(
         (PLUGIN_DIR / "_conf_schema.json").read_text(encoding="utf-8")
@@ -2455,7 +2549,7 @@ def test_schema() -> None:
     meta = (PLUGIN_DIR / "metadata.yaml").read_text(encoding="utf-8")
     assert "name: astrbot_plugin_bilibili_eyes" in meta
     assert "display_name: B站之眼" in meta
-    assert "version: 1.2.0" in meta
+    assert "version: 1.2.1" in meta
     # WebUI 标签名由 metadata 的 views 声明决定（AstrBot 4.30+），必须是中文标题
     assert "views:" in meta and "title: B站之眼控制台" in meta
     print("✅ 配置 schema / metadata")
@@ -2534,6 +2628,7 @@ def main() -> int:
     test_task_store_lifecycle()
     test_background_cancel_and_records()
     test_leak_filter()
+    test_wake_debounce_marker_and_retry()
     test_auth_and_settings_spec()
     test_schema()
     print("\n全部离线测试通过")

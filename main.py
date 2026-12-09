@@ -618,7 +618,7 @@ class BilibiliEyesPlugin(Star):
         self.plugin_web_api = PluginWebApi(self)
         self._sessdata_warned: set[str] = set()
         self._account_cache: tuple[float, dict] | None = None
-        logger.info(f"{LOG} 插件 v1.2.0 已加载")
+        logger.info(f"{LOG} 插件 v1.2.1 已加载")
 
     async def initialize(self) -> None:
         self._migrate_grouped_config()
@@ -1238,6 +1238,21 @@ class BilibiliEyesPlugin(Star):
         getter = getattr(event, "get_extra", None)
         wakeup_marker = getter(bg.WAKEUP_EXTRA_KEY) if callable(getter) else None
         if wakeup_marker or getattr(event, "event_kind", "") == "agent_wakeup":
+            # 打上「已送达」标记：后台看门狗据此判断唤醒有没有被别的插件拦掉。
+            setter = getattr(event, "set_extra", None)
+            if callable(setter):
+                try:
+                    setter(bg.WAKEUP_DELIVERED_EXTRA, True)
+                except Exception:
+                    pass
+            marker = wakeup_marker if isinstance(wakeup_marker, dict) else {}
+            task_id = str(marker.get("task_id") or "")
+            store = getattr(self, "_task_store", None)
+            if task_id and store is not None:
+                try:
+                    store.update(task_id, progress="主模型已接手", wake_ok=True)
+                except Exception:
+                    pass
             logger.info(f"{LOG} 后台观看唤醒事件：umo={event.unified_msg_origin}")
             return
 

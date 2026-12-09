@@ -48,6 +48,13 @@ except ImportError:  # pragma: no cover - 直接运行测试时
 
 LOG = "[B站之眼·后台]"
 WAKEUP_EXTRA_KEY = "_astrbot_bilibili_eyes_wakeup"
+# 唤醒是否真的走到主模型请求；由插件自己的 on_llm_request 打标。
+WAKEUP_DELIVERED_EXTRA = "_astrbot_bilibili_eyes_wakeup_delivered"
+# 去抖/合并类插件（attention_gate 的 send_gate 等）会把「看起来像群聊消息」的
+# 唤醒并进别的请求再 stop_event，导致主模型根本不回。这个标记让它们当成内部请求。
+DEBOUNCE_INTERNAL_EXTRA = "_send_gate_internal"
+# 唤醒被 stop 后等多久改用「纯内部唤醒」重试一次。
+WAKE_RETRY_SECONDS = 25
 
 
 @dataclass
@@ -851,10 +858,21 @@ class BackgroundWatchManager:
                     "ok": bool(ok),
                 },
             )
+            # 别让去抖类插件把这次唤醒当成普通群消息合并掉。
+            event.set_extra(DEBOUNCE_INTERNAL_EXTRA, True)
             await self.plugin.context.get_event_queue().put(event)
             logger.info(
                 f"{LOG} 唤醒主模型：task={task.task_id} umo={task.umo} ok={ok}"
             )
+            store = self.store
+            if store is not None:
+                try:
+                    # 只代表「已入队」；主模型真正接手时 on_llm_request 会改写成
+                    # 「主模型已接手」，任务页据此区分「没回」是拦了还是慢慢排队。
+                    store.update(task.task_id, progress="等待主模型接手")
+                except Exception:
+                    pass
+            self._watch_wake(task, event, text, ok)
             return True
         except Exception:
             logger.exception(f"{LOG} 唤醒主模型失败：task={task.task_id}")
@@ -872,6 +890,67 @@ class BackgroundWatchManager:
         except Exception:
             logger.warning(f"{LOG} 兜底说明发送失败：task={task.task_id}")
         return False
+
+    def _watch_wake(self, task: WatchTask, event: Any, prompt: str, ok: bool) -> None:
+        """唤醒入队后盯一眼：被别的插件 stop 掉就换内部唤醒重试一次。"""
+
+        try:
+            asyncio.create_task(
+                self._wake_watchdog(task, event, prompt, ok),
+                name=f"bili-eyes-wake-watch-{task.task_id}",
+            )
+        except Exception:  # 没有事件循环（测试/同步环境）时直接跳过
+            pass
+
+    async def _wake_watchdog(
+        self, task: WatchTask, event: Any, prompt: str, ok: bool
+    ) -> None:
+        delay = max(0, int(WAKE_RETRY_SECONDS))
+        if delay:
+            await asyncio.sleep(delay)
+        if self._closed:
+            return
+        try:
+            getter = getattr(event, "get_extra", None)
+            if callable(getter) and getter(WAKEUP_DELIVERED_EXTRA):
+                return
+            is_stopped = getattr(event, "is_stopped", None)
+            if not callable(is_stopped) or not is_stopped():
+                # 没被 stop：要么已经进模型，要么还在队列里排队，别重试。
+                return
+            logger.warning(
+                f"{LOG} 唤醒被其它插件拦截，改用内部唤醒重试：task={task.task_id}"
+            )
+            retry = AgentWakeupEvent(
+                context=self.plugin.context,
+                session=task.session,
+                platform_meta=task.platform_meta,
+                prompt=str(prompt),
+                source="background_task",
+                source_id=task.task_id,
+                source_event=None,
+            )
+            retry.set_extra(
+                WAKEUP_EXTRA_KEY,
+                {
+                    "task_id": task.task_id,
+                    "kind": task.kind,
+                    "status": task.status,
+                    "ok": bool(ok),
+                    "retry": True,
+                },
+            )
+            retry.set_extra(DEBOUNCE_INTERNAL_EXTRA, True)
+            await self.plugin.context.get_event_queue().put(retry)
+            store = self.store
+            if store is not None:
+                try:
+                    store.update(task.task_id, progress="唤醒被拦截，已用内部唤醒重试")
+                except Exception:
+                    pass
+            logger.info(f"{LOG} 内部唤醒重试已入队：task={task.task_id}")
+        except Exception:
+            logger.exception(f"{LOG} 唤醒重试失败：task={task.task_id}")
 
     def _prune_tasks(self, keep: int = 60, max_age_seconds: int = 3600) -> None:
         now = time.time()

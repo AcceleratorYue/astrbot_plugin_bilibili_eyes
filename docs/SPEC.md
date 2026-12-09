@@ -98,6 +98,13 @@ B 站内容「感知器官」插件：**子代理（眼睛）在隔离上下文�
 
 原有 `videos` / `video` / `transcript` 接口保留，列表页改读 `tasks`。
 
+**唤醒交付与防抖插件兼容（v1.2.1）**：
+
+- 唤醒事件统一 `set_extra("_send_gate_internal", True)`：凡按“内部请求”分类的防抖/合并插件（如 `attention_gate` 的 send_gate）会跳过合并与 `stop_event()`；不装这类插件时只是无害 extra；
+- 唤醒入队后 `WAKE_RETRY_SECONDS`（25s）看门狗：事件 `is_stopped()` 且未收到 `WAKEUP_DELIVERED_EXTRA` 时，用 `source="background_task"`、`source_event=None` 的内部唤醒重试一次，任务记录 `progress="唤醒被拦截，已用内部唤醒重试"`；未被 stop 的事件不重试（避免排队/慢请求导致重复回复）；
+- `on_llm_request` 收到唤醒时回写 `WAKEUP_DELIVERED_EXTRA` 与任务记录 `progress="主模型已接手"`，入队时先写「等待主模型接手」，用于区分“唤醒被丢弃”与“模型已接手但没输出”；
+- 重试路径不带 `source_event`，因此不继承原消息的 `group` / `plugins_name`；正文（观看结果 + 触发上下文）不变。
+
 **WebUI 任务页**：
 
 - 左侧导航：概览 / 登录 / **任务** / 11 组配置 / 缓存 / 诊断；「视频记录」「原文检索」两个入口合并进「任务」，概览页「最近观看」改为「最近任务」；
