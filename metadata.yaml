@@ -11,7 +11,7 @@ desc: >-
   文字证据来自内嵌字幕 OCR 与 ASR）；无官方字幕时可选用 AstrBot 已配置的
   STT Provider 做音频转录；可选增强模式用变化选帧 + 16:9 DP 拼图。
   后台观看任务可取消、可查派发记录与排队/失败原因（WebUI 任务页）。
-version: 1.2.1
+version: 1.2.2
 author: AcceleratorYue
 repo: https://github.com/AcceleratorYue/astrbot_plugin_bilibili_eyes
 social_link: https://github.com/AcceleratorYue

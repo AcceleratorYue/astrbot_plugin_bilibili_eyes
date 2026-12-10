@@ -2460,6 +2460,149 @@ def test_wake_debounce_marker_and_retry() -> None:
     print("✅ 后台观看：唤醒带内部标记，被拦截时自动内部重试一次")
 
 
+def test_wake_outcome_tracking() -> None:
+    """唤醒轮结局：已回复 / 模型沉默 / 空输出 / 发送失败，写进任务记录。"""
+
+    import tempfile
+    import types as _types
+
+    import eyes_tasks as ets
+    import main as plugin_main
+
+    store = ets.TaskStore(Path(tempfile.mkdtemp()) / "tasks")
+    task = store.create(
+        kind="video",
+        label="BV1WAKE",
+        bvid="BV1WAKE",
+        umo="test:GroupMessage:wake",
+        status="succeeded",
+    )
+    task_id = task["task_id"]
+
+    plugin = object.__new__(plugin_main.BilibiliEyesPlugin)
+    plugin._task_store = store
+    plugin._config = {}
+
+    class Comp:
+        def __init__(self, text):
+            self.text = text
+            self.type = "plain"
+
+    class Result:
+        def __init__(self, texts):
+            self.chain = [Comp(item) for item in texts]
+
+    class Event:
+        unified_msg_origin = "test:GroupMessage:wake"
+        event_kind = "agent_wakeup"
+
+        def __init__(self, texts=None):
+            self.extras = {
+                plugin_main.WAKE_OUTCOME_EXTRA: {
+                    "task_id": task_id,
+                    "state": "running",
+                }
+            }
+            self._result = Result(texts or [])
+            self.sent = []
+
+        def get_extra(self, key, default=None):
+            return self.extras.get(key, default)
+
+        def set_extra(self, key, value):
+            self.extras[key] = value
+
+        def get_result(self):
+            return self._result
+
+        async def send(self, chain):
+            self.sent.append(chain)
+            return True
+
+    def progress():
+        return store.get(task_id)["progress"]
+
+    async def run():
+        # 1) 有文本回复 → 已回复
+        event = Event(["视频看完了，讲的是传送门套传送门。"])
+        await plugin.on_decorating_result(event)
+        assert progress() == "已回复", progress()
+
+        # 2) 发送失败 → 发送失败
+        failing = Event(["这条会发送失败"])
+
+        async def boom(chain):
+            raise RuntimeError("network down")
+
+        failing.send = boom
+        await plugin.on_decorating_result(failing)
+        try:
+            await failing.send([])
+        except RuntimeError:
+            pass
+        assert progress() == "发送失败", progress()
+
+        # 3) keep_silent → 模型沉默（该轮不会产生 result，由 on_agent_done 兜底）
+        silent_event = Event([])
+        store.update(task_id, progress="主模型已接手")
+        resp = _types.SimpleNamespace(
+            completion_text="",
+            tools_call=[
+                _types.SimpleNamespace(
+                    function=_types.SimpleNamespace(name="keep_silent")
+                )
+            ],
+        )
+        await plugin.on_llm_response(silent_event, resp)
+        await plugin.on_agent_done(silent_event, None, resp)
+        assert progress() == "模型沉默", progress()
+
+        # 4) 没文本也没工具 → 空输出
+        empty_event = Event([])
+        store.update(task_id, progress="主模型已接手")
+        empty_resp = _types.SimpleNamespace(completion_text="", tools_call=[])
+        await plugin.on_llm_response(empty_event, empty_resp)
+        await plugin.on_agent_done(empty_event, None, empty_resp)
+        assert progress() == "空输出", progress()
+
+    asyncio.run(run())
+
+    # 5) 提示词硬约束：必须回报结果 + 禁止 keep_silent
+    prompt_plugin = _make_background_plugin()
+    task_stub = _types.SimpleNamespace(context_text="用户: 帮我看看这个视频", ignored=0)
+    success = prompt_plugin._watch_success_prompt(task_stub, None, "核心笔记")
+    failure = prompt_plugin._watch_failure_prompt(task_stub, "timeout")
+    for text in (success, failure):
+        assert "不要调用 keep_silent" in text, text
+        assert "本轮必须回报" in text, text
+    print("✅ 唤醒轮结局追踪 + 提示词禁止 keep_silent")
+
+
+def test_foreign_wake_not_marked() -> None:
+    """非本插件的 agent_wakeup（cron/自主生活/生图）不再打「后台观看」日志。"""
+
+    import eyes_background as background
+    import main as plugin_main
+
+    plugin = _make_background_plugin()
+    event = _BackgroundEvent("系统提醒")
+    event.event_kind = "agent_wakeup"
+    req = SimpleNamespace(prompt="系统提醒", extra_user_content_parts=[])
+    asyncio.run(plugin.on_llm_request(event, req))
+    assert event.get_extra(background.WAKEUP_DELIVERED_EXTRA) is None
+    assert not plugin._watchers.calls
+    assert not req.extra_user_content_parts
+
+    # 本插件唤醒仍然正常标记送达
+    plugin2 = _make_background_plugin()
+    wake = _BackgroundEvent("系统提醒")
+    wake.set_extra(background.WAKEUP_EXTRA_KEY, {"task_id": "t-wake"})
+    req2 = SimpleNamespace(prompt="系统提醒", extra_user_content_parts=[])
+    asyncio.run(plugin2.on_llm_request(wake, req2))
+    assert wake.get_extra(background.WAKEUP_DELIVERED_EXTRA) is True
+    print("✅ 观测修正：只有本插件唤醒打送达标记/日志")
+
+
 def test_schema() -> None:
     grouped = json.loads(
         (PLUGIN_DIR / "_conf_schema.json").read_text(encoding="utf-8")
@@ -2554,7 +2697,7 @@ def test_schema() -> None:
     meta = (PLUGIN_DIR / "metadata.yaml").read_text(encoding="utf-8")
     assert "name: astrbot_plugin_bilibili_eyes" in meta
     assert "display_name: B站之眼" in meta
-    assert "version: 1.2.1" in meta
+    assert "version: 1.2.2" in meta
     # WebUI 标签名由 metadata 的 views 声明决定（AstrBot 4.30+），必须是中文标题
     assert "views:" in meta and "title: B站之眼控制台" in meta
     print("✅ 配置 schema / metadata")
@@ -2633,6 +2776,8 @@ def main() -> int:
     test_task_store_lifecycle()
     test_background_cancel_and_records()
     test_leak_filter()
+    test_wake_outcome_tracking()
+    test_foreign_wake_not_marked()
     test_wake_debounce_marker_and_retry()
     test_auth_and_settings_spec()
     test_schema()

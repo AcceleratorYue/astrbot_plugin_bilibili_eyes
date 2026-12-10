@@ -365,7 +365,9 @@ function taskStatusTag(row) {
   const status = String(row.status || "");
   const label = taskStatusLabel(status, state.tasks.labels);
   const suffix = status === "queued" && Number(row.queue_position || 0) > 1 ? `<span class="t-queue">第 ${Number(row.queue_position)} 位</span>` : "";
-  return `<span class="t-status ${esc(status || "unknown")}">${esc(label)}</span>${suffix}`;
+  const progress = String(row.progress || "");
+  const titleAttr = progress ? ` title="${esc(progress)}"` : "";
+  return `<span class="t-status ${esc(status || "unknown")}"${titleAttr}>${esc(label)}</span>${suffix}`;
 }
 function renderTaskTable(rows, options = {}) {
   const compact = Boolean(options.compact);
@@ -705,6 +707,7 @@ function renderTaskMeta(task) {
   const rows = [
     ["任务 ID", task.task_id || "—"],
     ["状态", taskStatusLabel(task.status, state.tasks.labels)],
+    ["唤醒结果", task.progress || "—"],
     ["当前阶段", task.stage_label || task.stage || "—"],
     ["类型", taskKindLabel(task.kind)],
     ["来源", taskSourceLabel(task.source)],

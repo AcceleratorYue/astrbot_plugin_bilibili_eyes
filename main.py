@@ -86,6 +86,16 @@ LEAK_PATTERNS = (
         r"[^\]】)）]{0,60}[\]】)）]"
     ),
 )
+# 唤醒轮结局追踪：on_llm_response / on_agent_done / on_decorating_result
+# 判断这一轮到底有没有把结果发出去，写进任务记录 progress，WebUI 直接可查。
+WAKE_OUTCOME_EXTRA = "_astrbot_bilibili_eyes_wake_outcome"
+WAKE_OUTCOME_LABELS = {
+    "running": "主模型已接手",
+    "replied": "已回复",
+    "silent": "模型沉默",
+    "empty": "空输出",
+    "send_failed": "发送失败",
+}
 VIDEO_RESULT_TTL_SECONDS = 120
 CACHE_VERSION = "6"
 OCR_VERSION = "3"
@@ -622,7 +632,7 @@ class BilibiliEyesPlugin(Star):
         self.plugin_web_api = PluginWebApi(self)
         self._sessdata_warned: set[str] = set()
         self._account_cache: tuple[float, dict] | None = None
-        logger.info(f"{LOG} 插件 v1.2.1 已加载")
+        logger.info(f"{LOG} 插件 v1.2.2 已加载")
 
     async def initialize(self) -> None:
         self._migrate_grouped_config()
@@ -986,6 +996,9 @@ class BilibiliEyesPlugin(Star):
             "你之前派发的看视频任务已经在后台完成。下面是观看结果，以及你派发任务时的聊天上下文。\n"
             "请直接结合上下文，用你原本的身份和语气继续回复用户；"
             "如果用户已经转到别的话题，就先自然回应视频结果，再接当前话题。\n"
+            "本轮必须回报视频结果：用你自己的话把结果讲给用户，不要用沉默工具结束本轮；\n"
+            "只有结果本身违规/敏感、不适合展开时，才用一句话说明或拒绝，"
+            "不要调用 keep_silent（以及任何沉默工具）。\n"
             "不要提「子代理」「后台任务」「工具」「系统」，不要重新调用看视频工具，"
             "也不要编造结果之外的内容。\n"
             "</system_reminder>"
@@ -1013,6 +1026,9 @@ class BilibiliEyesPlugin(Star):
             "你之前派发的看视频任务失败了。不要编造视频内容，"
             "用你自己的话告诉用户没看成、可以稍后再试；"
             "如果用户已经转到别的话题，就简短带过，不要反复解释。\n"
+            "本轮必须回报这次观看失败：不要用沉默工具结束本轮；"
+            "只有结果本身不适合展开时，才用一句话说明或拒绝，"
+            "不要调用 keep_silent（以及任何沉默工具）。\n"
             "不要提「子代理」「后台任务」「工具」「系统」。\n"
             "</system_reminder>"
         )
@@ -1241,8 +1257,9 @@ class BilibiliEyesPlugin(Star):
         # 不再注入链接提示/追问摘要，避免重复污染。
         getter = getattr(event, "get_extra", None)
         wakeup_marker = getter(bg.WAKEUP_EXTRA_KEY) if callable(getter) else None
-        if wakeup_marker or getattr(event, "event_kind", "") == "agent_wakeup":
-            # 打上「已送达」标记：后台看门狗据此判断唤醒有没有被别的插件拦掉。
+        if wakeup_marker:
+            # 本插件的后台观看唤醒：prompt 里已经带好结果和触发上下文，
+            # 不再注入链接提示/追问摘要；打送达标记并开始追踪本轮结局。
             setter = getattr(event, "set_extra", None)
             if callable(setter):
                 try:
@@ -1251,13 +1268,21 @@ class BilibiliEyesPlugin(Star):
                     pass
             marker = wakeup_marker if isinstance(wakeup_marker, dict) else {}
             task_id = str(marker.get("task_id") or "")
-            store = getattr(self, "_task_store", None)
-            if task_id and store is not None:
-                try:
-                    store.update(task_id, progress="主模型已接手", wake_ok=True)
-                except Exception:
-                    pass
-            logger.info(f"{LOG} 后台观看唤醒事件：umo={event.unified_msg_origin}")
+            if task_id:
+                self._update_wake_progress(
+                    task_id, WAKE_OUTCOME_LABELS["running"], wake_ok=True
+                )
+                self._set_wake_outcome(
+                    event, {"task_id": task_id, "state": "running"}
+                )
+            logger.info(
+                f"{LOG} 后台观看唤醒进入主模型：umo={event.unified_msg_origin} "
+                f"task={task_id or '-'}"
+            )
+            return
+        if getattr(event, "event_kind", "") == "agent_wakeup":
+            # 其它来源的唤醒（cron / 自主生活回合 / 生图 / 原生子代理）：
+            # 不注入本插件的链接提示，也不打本插件的「后台观看」日志。
             return
 
         umo = event.unified_msg_origin
@@ -1338,6 +1363,135 @@ class BilibiliEyesPlugin(Star):
         finally:
             self._active.pop(umo, None)
 
+    # -- 唤醒轮结局 ---------------------------------------------------
+
+    @staticmethod
+    def _wake_outcome(event) -> dict | None:
+        getter = getattr(event, "get_extra", None)
+        outcome = getter(WAKE_OUTCOME_EXTRA) if callable(getter) else None
+        if isinstance(outcome, dict) and outcome.get("task_id"):
+            return outcome
+        return None
+
+    @staticmethod
+    def _set_wake_outcome(event, outcome: dict) -> None:
+        setter = getattr(event, "set_extra", None)
+        if callable(setter):
+            try:
+                setter(WAKE_OUTCOME_EXTRA, outcome)
+            except Exception:
+                pass
+
+    def _update_wake_progress(self, task_id: str, progress: str, **fields) -> None:
+        store = getattr(self, "_task_store", None)
+        if not task_id or store is None:
+            return
+        try:
+            store.update(task_id, progress=progress, **fields)
+        except Exception:
+            pass
+
+    @filter.on_llm_response(priority=100)
+    async def on_llm_response(self, event: AstrMessageEvent, resp):
+        """记录唤醒轮的模型输出，供任务页判定「已回复 / 模型沉默 / 空输出」。"""
+
+        outcome = self._wake_outcome(event)
+        if outcome is None:
+            return
+        text = str(getattr(resp, "completion_text", "") or "").strip()
+        tool_names: list[str] = []
+        calls = (
+            getattr(resp, "tools_call", None)
+            or getattr(resp, "tool_calls", None)
+            or []
+        )
+        try:
+            for call in calls:
+                fn = getattr(call, "function", None)
+                name = getattr(fn, "name", None) or getattr(call, "name", None)
+                if name:
+                    tool_names.append(str(name))
+        except Exception:
+            tool_names = []
+        outcome["last_text"] = bool(text)
+        if tool_names:
+            outcome["last_tool_calls"] = tool_names[-8:]
+        self._set_wake_outcome(event, outcome)
+
+    @filter.on_agent_done(priority=100)
+    async def on_agent_done(self, event: AstrMessageEvent, run_context, response):
+        """Agent 结束时给唤醒轮定性（keep_silent 轮不会产生 result，必须在这里兜底）。"""
+
+        outcome = self._wake_outcome(event)
+        if outcome is None or outcome.get("state") in ("replied", "send_failed"):
+            return
+        task_id = str(outcome.get("task_id") or "")
+        text = str(getattr(response, "completion_text", "") or "").strip()
+        tool_names = [str(item) for item in (outcome.get("last_tool_calls") or [])]
+        silent = False
+        getter = getattr(event, "get_extra", None)
+        if callable(getter):
+            try:
+                silent = bool(getter("_suanle_silent_requested", False))
+            except Exception:
+                silent = False
+        if "keep_silent" in tool_names or silent:
+            state = "silent"
+        elif text or outcome.get("last_text"):
+            state = "replied"
+        else:
+            state = "empty"
+        outcome["state"] = state
+        self._set_wake_outcome(event, outcome)
+        self._update_wake_progress(task_id, WAKE_OUTCOME_LABELS[state])
+
+    def _wrap_wake_send(self, event, task_id: str) -> None:
+        """给唤醒轮的发送包一层：发送异常时把任务记录改成「发送失败」。"""
+
+        if getattr(event, "_bili_eyes_wake_send_wrapped", False):
+            return
+        original_send = getattr(event, "send", None)
+        if not callable(original_send):
+            return
+
+        async def wrapped(message):
+            try:
+                return await original_send(message)
+            except Exception:
+                self._update_wake_progress(
+                    task_id, WAKE_OUTCOME_LABELS["send_failed"]
+                )
+                raise
+
+        try:
+            event.send = wrapped
+            event.set_extra("_bili_eyes_wake_send_wrapped", True)
+        except Exception:
+            pass
+
+    def _finalize_wake_reply(self, event, chain, outcome: dict) -> None:
+        """发送前确认唤醒轮有可发内容 → 记「已回复」，并监听发送失败。"""
+
+        task_id = str(outcome.get("task_id") or "")
+        if not task_id:
+            return
+        plain = "".join(
+            str(getattr(component, "text", "") or "") for component in chain
+        ).strip()
+        has_media = any(
+            str(getattr(component, "type", "") or "")
+            in ("image", "video", "record", "file", "face", "json")
+            for component in chain
+        )
+        if not plain and not has_media:
+            # 例如全部是泄露提示被清理掉：这一轮实际没有可发内容。
+            self._update_wake_progress(task_id, WAKE_OUTCOME_LABELS["empty"])
+            return
+        self._wrap_wake_send(event, task_id)
+        outcome["state"] = "replied"
+        self._set_wake_outcome(event, outcome)
+        self._update_wake_progress(task_id, WAKE_OUTCOME_LABELS["replied"])
+
     @filter.on_decorating_result(priority=800)
     async def on_decorating_result(self, event: AstrMessageEvent):
         """发送前清掉模型照抄的内部提示（v1.2.0）。"""
@@ -1365,6 +1519,9 @@ class BilibiliEyesPlugin(Star):
                     component.text = cleaned
                 except Exception:
                     pass
+        outcome = self._wake_outcome(event)
+        if outcome is not None:
+            self._finalize_wake_reply(event, chain, outcome)
         if not changed:
             return
         remaining = "".join(
