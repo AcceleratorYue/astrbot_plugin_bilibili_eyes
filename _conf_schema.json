@@ -632,6 +632,73 @@
       }
     }
   },
+  "dynamic": {
+    "description": "读动态",
+    "type": "object",
+    "hint": "读取 B 站 UP 主的空间动态（图文/视频/转发/专栏）；图片可交给视觉模型转述，结果带缓存。",
+    "items": {
+      "dynamic_enabled": {
+        "description": "启用读动态",
+        "type": "bool",
+        "hint": "开启后模型可调用 bilibili_dynamic，也可用 /看动态；关闭后隐藏该能力",
+        "default": true
+      },
+      "dynamic_default_count": {
+        "description": "默认读取条数",
+        "type": "int",
+        "hint": "默认 5 条；首次拉取一页有 12 条，按条数截取",
+        "default": 5
+      },
+      "dynamic_max_count": {
+        "description": "最大读取条数",
+        "type": "int",
+        "hint": "默认 10；工具/指令传参超过时按此上限截断",
+        "default": 10
+      },
+      "dynamic_max_images": {
+        "description": "单次最多转述图片数",
+        "type": "int",
+        "hint": "默认 4；按动态顺序取前 N 张交给视觉模型，0 = 不转述",
+        "default": 4
+      },
+      "dynamic_image_caption_enabled": {
+        "description": "图片转述",
+        "type": "bool",
+        "hint": "默认开启；用视觉模型逐张描述动态图片。关闭后只返回文字与图片数量",
+        "default": true
+      },
+      "dynamic_cache_ttl_minutes": {
+        "description": "动态缓存时间（分钟）",
+        "type": "int",
+        "hint": "默认 15；同一 UP 的同一页在缓存期内不重复请求 B 站（含图片转述结果）",
+        "default": 15
+      },
+      "dynamic_cache_max_entries": {
+        "description": "动态缓存条目上限",
+        "type": "int",
+        "hint": "默认 200；超出后按时间淘汰最旧条目",
+        "default": 200
+      },
+      "dynamic_include_stats": {
+        "description": "附带互动数据",
+        "type": "bool",
+        "hint": "默认开启；在动态摘要里带点赞/评论/转发数",
+        "default": true
+      },
+      "dynamic_include_forward": {
+        "description": "转发动态附带原动态",
+        "type": "bool",
+        "hint": "默认开启；转发动态会附上原动态作者与内容摘要（最多递归一层）",
+        "default": true
+      },
+      "dynamic_max_chars": {
+        "description": "动态摘要字数上限",
+        "type": "int",
+        "hint": "默认 2000；超出后截断并标注，避免占满上下文",
+        "default": 2000
+      }
+    }
+  },
   "video_files": {
     "description": "聊天视频文件",
     "type": "object",

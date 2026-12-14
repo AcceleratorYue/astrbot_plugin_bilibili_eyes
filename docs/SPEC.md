@@ -1,6 +1,6 @@
-# astrbot_plugin_bilibili_eyes · SPEC v1.2
+# astrbot_plugin_bilibili_eyes · SPEC v1.3
 
-> 状态：已与作者确认（2026-10-22）；v1.1.0 后台观看与编程式唤醒已于 2026-12-06 补充，见 2.2；v1.2.0 任务留档 / 取消 / 泄露过滤 / WebUI 任务页已于 2026-12-07 补充，见 2.3。本文件是实施依据；改需求先改本文件再改代码。
+> 状态：已与作者确认（2026-10-22）；v1.1.0 后台观看与编程式唤醒已于 2026-12-06 补充，见 2.2；v1.2.0 任务留档 / 取消 / 泄露过滤 / WebUI 任务页已于 2026-12-07 补充，见 2.3；v1.3.0 读动态已于 2026-12-14 补充，见 2.4。本文件是实施依据；改需求先改本文件再改代码。
 
 ## 1. 定位
 
@@ -9,14 +9,14 @@ B 站内容「感知器官」插件：**子代理（眼睛）在隔离上下文�
 - 子代理：`context.llm_generate`（隔离上下文），输入关键帧图片 + 字幕/简介/评论，输出客观、有界的观影笔记。
 - 主模型：通过 function tool 拿到笔记文本，理解后自行组织回复；默认不接收图片。
 - 不是 L1：插件不生成"总结消息"直接发送；所有播报都由主模型完成。
-- 不做：ASR（只留接口桩）、长期记忆、番剧/直播、动态（后续）。
+- 不做：ASR（只留接口桩）、长期记忆、番剧/直播、关注流动态与动态订阅。
 
 ## 2. 触发方式
 
 | 方式 | 规则 |
 | --- | --- |
 | 链接/视频提示 | 消息本身或引用消息含 B站链接（BV/av/短链/完整链接/小程序卡片）或聊天视频文件时，在 LLM 请求前注入临时提示（`extra_user_content_parts`），由模型自主决定是否调用 `bilibili_watch` / `bilibili_video`；不强制触发 |
-| 指令 | `/看视频 <链接/BV>`（可回复/引用带链接或卡片的消息）、`/看主页 <UID/链接/用户名>`、`/取消观看`（别名 `bcancel`，取消当前会话排队/观看中的任务）；`/看视频` 派发后台观看并立即回复开始提示（ack，不登记同步待办），`/看主页` 仍是快速同步查询 |
+| 指令 | `/看视频 <链接/BV>`（可回复/引用带链接或卡片的消息）、`/看主页 <UID/链接/用户名>`、`/看动态 <UP/UID/空间链接/动态链接>`（别名 `bdyn`，v1.3.0）、`/取消观看`（别名 `bcancel`，取消当前会话排队/观看中的任务）；`/看视频` 派发后台观看并立即回复开始提示（ack，不登记同步待办），`/看主页`、`/看动态` 仍是快速同步查询（`/看动态` 直接回复） |
 | 总开关 | `nl_trigger_enabled`（WebUI 文案「链接/视频提示」）：false 时不注入链接/视频提示，模型仍可主动调用工具；`/看视频`、`/看主页` 不受影响（重载生效） |
 
 - 同一消息既有视频链接又有 UP 意图 → 视频优先。
@@ -118,6 +118,18 @@ B 站内容「感知器官」插件：**子代理（眼睛）在隔离上下文�
 - 任务详情：任务元信息、阶段时间线、聊天上下文，以及「核心笔记 / 其他客观内容 / 帧预算 / 原文检索」标签；
 - `metadata.yaml` 新增 `views:`（`name: pluginCenter`、`title: B站之眼控制台`、`description`、`target: plugin_page`）：AstrBot 4.30+ 的插件页标签用 `title`，4.29.x 没有该字段、仍显示目录名 `pluginCenter`；`pages/pluginCenter/_page.json` 标题同步为「B站之眼控制台」（当前 AstrBot 不读取该文件，仅保留）。
 
+### 2.4 2026-12 读动态（v1.3.0）
+
+- 新增 `eyes_dynamic.py`（纯解析/格式化/图片转述）与 `BiliClient.get_space_dynamics / get_dynamic_detail / fetch_image`；
+- 接口：`GET /x/polymer/web-dynamic/v1/feed/space`（WBI + buvid + 空间 Referer + `dm_params()` + `features=itemOpusStyle,listOnlyfans,opusBigCover,onlyfansVote,forwardListHidden,decorationCard,commentsNewVersion`）；单条走 `GET /x/polymer/web-dynamic/v1/detail?id=…`；图片走 BFS `@480w_300h_1c.webp` 轻量版并回退原图；
+- 解析按 `major.type`：`archive`（视频）/ `opus.summary+pics`（新版图文、专栏）/ `draw.items`（旧版图片）/ `orig`（转发，递归一层）/ `live_rcmd`（直播）/ `desc.text`（纯文字）；`pub_ts` 字符串秒转 int；跳过空动态、按 id 去重；
+- 工具 `bilibili_dynamic(query, count="5", page="1", images="auto")`：UP 名/UID/空间链接/动态链接；`count` 夹在 1..`dynamic_max_count`；`page` 1–5（按 `offset` 续拉，每页缓存）；多候选返回 `<up_candidates>`；结果包 `<dynamic_digest>` + `<data_note>`；写入 `_session_materials(kind=dynamic)` 供 30 分钟内追问；
+- 指令 `/看动态`（别名 `bdyn`）：同步取数后 `_reply_now` 直接回复，不走模型；与其它查询共用 `user_daily_quota`；
+- 图片转述：`dynamic_image_caption_enabled`（默认开）且 `_vision()` 可用时，按动态顺序取前 `dynamic_max_images`（默认 4）张，下载后交 `eyes_dynamic.describe_images()`（`context.llm_generate` 逐张并发、1-2 句、≤120 字）；结果写入 `DynamicItem.captions` 并随页缓存保存；无视觉 provider 时只给图片数量；
+- 缓存：`eyes_cache.DynamicCache`（`data/dynamics/{uid}_p{page}.json`，TTL `dynamic_cache_ttl_minutes` 默认 15、上限 `dynamic_cache_max_entries` 默认 200、图片目录按 TTL 清理）；风控 `-352/-799/-412` 记 60 秒冷却，未登录 `-101` 返回登录提示；
+- 触发提示：消息/引用里的 `space.bilibili.com`、`t.bilibili.com`、`bilibili.com/opus`、`bilibili.com/dynamic` → `<bilibili_dynamic_hint>`（空间提示 `bilibili_dynamic` + `bilibili_up`；动态提示 `bilibili_dynamic`）；只提示不强制，`dynamic_enabled=false` 时关闭；
+- 新配置组 `dynamic` 10 项（见 5.8）。
+
 ## 3. 功能清单
 
 | 编号 | 功能 |
@@ -130,7 +142,7 @@ B 站内容「感知器官」插件：**子代理（眼睛）在隔离上下文�
 | F6 | 热点选帧（弹幕密度 XML + `view_points` + 字幕高信息段 + 均匀保底，共 12 帧） |
 | F7 | 截帧（480P，ffmpeg）与联系图（按需附图用） |
 | F8 | 子代理观影笔记（客观、≤1500 字、带证据/不确定项、无价值判断） |
-| F9 | 主模型工具：`bilibili_watch` / `bilibili_video`（派发即返回，完成后自动回传）/ `bilibili_up` / `bilibili_ask` / `bilibili_frame` / `bilibili_transcript` |
+| F9 | 主模型工具：`bilibili_watch` / `bilibili_video`（派发即返回，完成后自动回传）/ `bilibili_up` / `bilibili_dynamic` / `bilibili_ask` / `bilibili_frame` / `bilibili_transcript` |
 | F10 | 多链接说明、UP 用户名歧义处理 |
 | F11 | 笔记缓存（BV+P+材料版本，TTL 7 天，LRU 500） |
 | F12 | 原始材料仅会话内临时保留 30 分钟（供追问） |
@@ -142,6 +154,7 @@ B 站内容「感知器官」插件：**子代理（眼睛）在隔离上下文�
 | F18 | 聊天视频文件分析（私聊直接发送 / 群聊引用消息；内嵌字幕 OCR、ASR、画面；`LOCAL_` 伪 BVID） |
 | F19 | 后台任务留档与取消（`TaskStore` 写 `data/tasks/watch_tasks.json`，上限 300 条 / 14 天；重载标记中断；`bilibili_cancel_watch` / `/取消观看`，不唤醒、留档） |
 | F20 | 派发提示泄露过滤（`on_decorating_result` + `LEAK_PATTERNS`）与 WebUI 任务页 / 任务 WebAPI（`tasks`、`task`、`tasks/cancel`、`tasks/clear`） |
+| F21 | 读动态（v1.3.0）：`bilibili_dynamic` 工具 / `/看动态` 指令读 UP 空间动态与单条动态；图片视觉转述（默认 4 张）；`DynamicCache` 15 分钟缓存；空间/动态链接触发提示 |
 
 ## 4. 子代理输入与输出
 
@@ -245,6 +258,21 @@ B 站内容「感知器官」插件：**子代理（眼睛）在隔离上下文�
 
 v1.2.0 未新增配置项：任务记录上限 300 条、保留 14 天是 `TaskStore` 的固定值，取消不需要额外开关。
 
+### 5.8 读动态（v1.3.0）
+
+| 配置 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `dynamic_enabled` | bool | true | 读动态总开关；false 时工具/指令/触发提示一起关闭 |
+| `dynamic_default_count` | int | 5 | 默认读取条数 |
+| `dynamic_max_count` | int | 10 | 最大读取条数（工具/指令超过时截断） |
+| `dynamic_max_images` | int | 4 | 单次最多转述图片数；0 = 不转述 |
+| `dynamic_image_caption_enabled` | bool | true | 是否用视觉模型转述动态图片 |
+| `dynamic_cache_ttl_minutes` | int | 15 | 动态列表缓存 TTL（分钟） |
+| `dynamic_cache_max_entries` | int | 200 | 动态缓存条目上限 |
+| `dynamic_include_stats` | bool | true | 摘要附带点赞/评论/转发数 |
+| `dynamic_include_forward` | bool | true | 转发动态附带原动态（递归一层） |
+| `dynamic_max_chars` | int | 2000 | 动态摘要字数上限 |
+
 ### 5.6 其它
 
 | 配置 | 类型 | 默认 | 说明 |
@@ -300,6 +328,15 @@ v1.2.0 未新增配置项：任务记录上限 300 条、保留 14 天是 `TaskS
 - 只做内嵌字幕 OCR + ASR + 画面分析，没有 B站字幕/评论/简介；
 - 档位与 B站视频一致（`video_mode`），笔记/原文缓存使用 `LOCAL_` 伪 BVID。
 
+### 6.6 读动态（v1.3.0）
+
+- 触发：模型调用 `bilibili_dynamic`；用户发 `/看动态`；消息/引用出现空间或动态链接 → 注入 `<bilibili_dynamic_hint>`（不强制）；
+- 取数：动态链接 → 详情接口；UP 名 → `_resolve_up`（`search_up` + `get_up_profile`）；UID/空间链接 → 直接 feed；每页缓存 15 分钟，`page>1` 按上一页 `offset` 续拉；
+- 图片：按顺序取前 N 张 → 下载 480w 轻量图 → `describe_images()` 并发转述 → 写回 `captions` 与缓存；无视觉 provider 降级为数量；
+- 工具返回：`<dynamic_digest>`（UP、时间、类型、视频 BV、文本、图片转述、原动态、互动数）+ `<data_note>`；并写入会话材料供追问；
+- 指令返回：`_reply_now("「{name}」的动态：\n{digest}")`，直接发送并 `stop_event`，不经过主模型；
+- 失败：未登录提示配置 SESSDATA / 扫码；风控 60 秒冷却并返回稍后再试；不存在返回没找到；均不编造内容。
+
 ## 7. 安全
 
 - 素材包在 `<video_content>`、`<audience_voices>`、`<up_profile>` 中；
@@ -316,7 +353,8 @@ v1.2.0 未新增配置项：任务记录上限 300 条、保留 14 天是 `TaskS
 - WebUI 标签标题依赖 `metadata.yaml` 的 `views` 字段：AstrBot 4.30+ 显示「B站之眼控制台」，4.29.x 无该字段、标签仍显示目录名 `pluginCenter`；
 - 取消：4.30+ 取消后台任务；4.29.3 没有后台任务管理器，`bilibili_cancel_watch` / `/取消观看` 回复“当前版本没有后台观看任务，无需取消”；
 - 任务记录是本地 JSON（`data/tasks/`），无新增依赖，可随时删除，不影响笔记/原文缓存；
-- 与静默时段插件共存：其拦截优先，本插件不绕过。
+- 与静默时段插件共存：其拦截优先，本插件不绕过；
+- 读动态（v1.3.0）：需要登录态（`sessdata` 或扫码凭据），4.29.x / 4.30.x 均可；无需后台任务与编程式唤醒；图片转述依赖视觉 provider（`vision_provider_id` 或主模型支持 image），无视觉时自动降级。
 
 ## 9. 实现顺序
 

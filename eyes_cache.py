@@ -178,3 +178,82 @@ class MaterialStore:
         ordered = sorted(self._items.items(), key=lambda item: item[1][0])
         for key, _value in ordered[: len(self._items) - self.max_entries]:
             self._items.pop(key, None)
+
+
+class DynamicCache:
+    """空间动态列表缓存 + 动态图片临时目录（读动态用）。"""
+
+    def __init__(
+        self,
+        directory: Path,
+        ttl_minutes: int = 15,
+        max_entries: int = 200,
+    ):
+        self.directory = Path(directory)
+        self.directory.mkdir(parents=True, exist_ok=True)
+        self.images_dir = self.directory / "images"
+        self.images_dir.mkdir(parents=True, exist_ok=True)
+        self.ttl_seconds = max(1, int(ttl_minutes)) * 60
+        self.max_entries = max(1, int(max_entries))
+
+    def _path(self, uid: int, page: int = 1) -> Path:
+        return self.directory / f"{int(uid)}_p{max(1, int(page))}.json"
+
+    def get(self, uid: int, page: int = 1) -> dict | None:
+        path = self._path(uid, page)
+        if not path.is_file():
+            return None
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+        created = float(payload.get("created") or 0)
+        if not created or time.time() - created > self.ttl_seconds:
+            try:
+                path.unlink()
+            except Exception:
+                pass
+            return None
+        return payload
+
+    def set(self, uid: int, page: int, payload: dict) -> None:
+        if not isinstance(payload, dict):
+            return
+        data = dict(payload)
+        data.setdefault("created", time.time())
+        try:
+            self._path(uid, page).write_text(
+                json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8"
+            )
+        except Exception:
+            return
+        self.prune()
+
+    def prune(self) -> None:
+        if not self.directory.is_dir():
+            return
+        files = sorted(
+            self.directory.glob("*.json"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        now = time.time()
+        for path in files:
+            try:
+                if now - path.stat().st_mtime > self.ttl_seconds:
+                    path.unlink()
+            except Exception:
+                pass
+        for path in files[self.max_entries :]:
+            try:
+                path.unlink()
+            except Exception:
+                pass
+        if self.images_dir.is_dir():
+            deadline = now - max(self.ttl_seconds, 1800)
+            for image in self.images_dir.glob("*"):
+                try:
+                    if image.is_file() and image.stat().st_mtime < deadline:
+                        image.unlink()
+                except Exception:
+                    pass

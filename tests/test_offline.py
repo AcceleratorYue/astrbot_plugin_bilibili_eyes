@@ -2603,6 +2603,553 @@ def test_foreign_wake_not_marked() -> None:
     print("✅ 观测修正：只有本插件唤醒打送达标记/日志")
 
 
+def _dynamic_fixtures():
+    """读动态测试夹具：视频 / 图文(opus) / 转发 / 纯文字 / 旧版 draw / 空动态。"""
+
+    return [
+        {
+            "id_str": "1280000000000000001",
+            "type": "DYNAMIC_TYPE_AV",
+            "basic": {"jump_url": "//www.bilibili.com/video/BV1AHnB6NEhM"},
+            "modules": {
+                "module_author": {"name": "测试UP", "mid": 123, "pub_ts": "1797045901"},
+                "module_dynamic": {
+                    "desc": {"text": ""},
+                    "major": {
+                        "type": "MAJOR_TYPE_ARCHIVE",
+                        "archive": {
+                            "bvid": "BV1AHnB6NEhM",
+                            "title": "新视频标题",
+                            "duration_text": "01:22",
+                        },
+                    },
+                },
+                "module_stat": {
+                    "like": {"count": 123},
+                    "comment": {"count": 4},
+                    "forward": {"count": 2},
+                },
+            },
+        },
+        {
+            "id_str": "1280000000000000002",
+            "type": "DYNAMIC_TYPE_DRAW",
+            "basic": {},
+            "modules": {
+                "module_author": {"name": "测试UP", "mid": 123, "pub_ts": "1797000000"},
+                "module_dynamic": {
+                    "desc": {"text": ""},
+                    "topic": {"name": "测试话题"},
+                    "major": {
+                        "type": "MAJOR_TYPE_OPUS",
+                        "opus": {
+                            "title": "",
+                            "summary": {"text": "今天发点图\n第二行"},
+                            "pics": [
+                                {"url": "https://i0.hdslb.com/a.png", "width": 800, "height": 600},
+                                {"url": "https://i0.hdslb.com/b.png", "width": 800, "height": 600},
+                            ],
+                        },
+                    },
+                },
+                "module_stat": {
+                    "like": {"count": 50},
+                    "comment": {"count": 3},
+                    "forward": {"count": 1},
+                },
+            },
+        },
+        {
+            "id_str": "1280000000000000003",
+            "type": "DYNAMIC_TYPE_FORWARD",
+            "basic": {},
+            "modules": {
+                "module_author": {"name": "测试UP", "mid": 123, "pub_ts": "1796900000"},
+                "module_dynamic": {"desc": {"text": "转发一下这个视频"}, "major": {}},
+                "module_stat": {
+                    "like": {"count": 7},
+                    "comment": {"count": 1},
+                    "forward": {"count": 0},
+                },
+            },
+            "orig": {
+                "id_str": "1280000000000000004",
+                "type": "DYNAMIC_TYPE_AV",
+                "modules": {
+                    "module_author": {"name": "原作者", "mid": 999, "pub_ts": "1796800000"},
+                    "module_dynamic": {
+                        "desc": {"text": ""},
+                        "major": {
+                            "type": "MAJOR_TYPE_ARCHIVE",
+                            "archive": {
+                                "bvid": "BV1oMCozLEPz",
+                                "title": "原视频",
+                                "duration_text": "03:00",
+                            },
+                        },
+                    },
+                },
+            },
+        },
+        {
+            "id_str": "1280000000000000004",
+            "type": "DYNAMIC_TYPE_WORD",
+            "basic": {},
+            "modules": {
+                "module_author": {"name": "测试UP", "mid": 123, "pub_ts": "1796800000"},
+                "module_dynamic": {"desc": {"text": "纯文字动态"}, "major": {}},
+            },
+        },
+        {
+            "id_str": "1280000000000000005",
+            "type": "DYNAMIC_TYPE_DRAW",
+            "basic": {},
+            "modules": {
+                "module_author": {"name": "测试UP", "mid": 123, "pub_ts": "1796700000"},
+                "module_dynamic": {
+                    "major": {
+                        "type": "MAJOR_TYPE_DRAW",
+                        "draw": {
+                            "items": [
+                                {
+                                    "src": "https://i0.hdslb.com/old1.jpg",
+                                    "width": "1000",
+                                    "height": "800",
+                                }
+                            ]
+                        },
+                    }
+                },
+            },
+        },
+        {
+            "id_str": "1280000000000000006",
+            "type": "DYNAMIC_TYPE_AV",
+            "basic": {},
+            "modules": {
+                "module_author": {"name": "测试UP", "mid": 123, "pub_ts": "1796600000"},
+                "module_dynamic": {"desc": {}, "major": {"archive": {}}},
+            },
+        },
+    ]
+
+
+def test_dynamic_parser() -> None:
+    import eyes_dynamic as ed
+
+    raws = _dynamic_fixtures()
+    items = [ed.parse_dynamic_item(raw) for raw in raws]
+    # 视频动态
+    assert items[0].kind == "video" and items[0].video.bvid == "BV1AHnB6NEhM"
+    assert items[0].pub_ts == 1797045901 and items[0].like == 123
+    assert items[0].video.title == "新视频标题" and items[0].video.duration == "01:22"
+    assert items[0].jump_url == "https://www.bilibili.com/video/BV1AHnB6NEhM"
+    # 新版图文：正文在 opus.summary，图片在 opus.pics
+    assert items[1].kind == "image" and items[1].text == "今天发点图\n第二行"
+    assert [img.url for img in items[1].images] == [
+        "https://i0.hdslb.com/a.png",
+        "https://i0.hdslb.com/b.png",
+    ]
+    assert items[1].topic == "测试话题"
+    # 转发：原动态解析一层
+    assert items[2].kind == "forward" and items[2].text == "转发一下这个视频"
+    assert items[2].forward.author == "原作者"
+    assert items[2].forward.video.bvid == "BV1oMCozLEPz"
+    # 旧版 draw
+    assert items[4].kind == "image" and items[4].images[0].url == "https://i0.hdslb.com/old1.jpg"
+    # 纯文字 / 空动态
+    assert items[3].kind == "text" and items[3].text == "纯文字动态"
+    assert items[5] is None
+
+    page = ed.parse_dynamic_page(
+        {"items": raws, "offset": "off-1", "has_more": True, "total": 6}, uid=123
+    )
+    assert len(page.items) == 5 and page.offset == "off-1" and page.has_more and page.total == 6
+    # 转发内层 id 与外层重复时按动态自身 id 去重，不应误删（外层 id 不同）
+    roundtrip = ed.page_from_payload(ed.page_to_payload(page))
+    assert roundtrip and len(roundtrip.items) == 5
+    assert roundtrip.items[2].forward.video.bvid == "BV1oMCozLEPz"
+    assert roundtrip.items[1].text == "今天发点图\n第二行"
+
+    page.items[1].captions = ["图一描述", "图二描述"]
+    digest = ed.format_digest(
+        page,
+        name="测试UP",
+        count=5,
+        include_stats=True,
+        include_forward=True,
+        max_chars=5000,
+    )
+    assert "UP：测试UP · UID 123 · 最近 5 条动态" in digest, digest
+    assert "视频：BV1AHnB6NEhM 《新视频标题》 时长 01:22" in digest
+    assert "文本：今天发点图 / 第二行" in digest
+    assert "图片（2 张，已转述）：图1：图一描述；图2：图二描述" in digest
+    assert "原动态（原作者 原作者）：视频：BV1oMCozLEPz 《原视频》 时长 03:00" in digest
+    assert "互动：点赞 123 / 评论 4 / 转发 2" in digest
+    assert "话题：#测试话题#" in digest
+
+    short = ed.format_digest(page, name="测试UP", count=5, max_chars=80)
+    assert "已截断" in short and len(short) < 120
+
+    # 链接提取
+    links = (
+        "看 https://t.bilibili.com/1280791464231567364 和 "
+        "https://www.bilibili.com/opus/1269737863374700553 以及 "
+        "https://bilibili.com/dynamic/1280000000000000001"
+    )
+    assert ed.extract_dynamic_ids(links) == [
+        "1280791464231567364",
+        "1269737863374700553",
+        "1280000000000000001",
+    ]
+    assert ed.extract_dynamic_id("没有链接") == ""
+    print("✅ 动态解析：视频/图文(opics)/转发/旧 draw/纯文字/去重/序列化/摘要/链接")
+
+
+def test_dynamic_client() -> None:
+    import eyes_client as bc
+
+    client = bc.BiliClient(interval=0)
+    client.http.ensure_buvid = lambda: None
+    client.http._wbi_keys = ("a" * 32, "b" * 32)
+    client.http._wbi_time = 1e18  # 避免测试触发 nav 请求
+
+    calls = []
+
+    def fake_get_json(url, timeout=20, headers=None, retries=2):
+        calls.append({"url": url, "headers": headers or {}})
+        if "feed/space" in url:
+            return {
+                "code": 0,
+                "data": {
+                    "items": _dynamic_fixtures()[:2],
+                    "offset": "off1",
+                    "has_more": True,
+                    "total": 12,
+                },
+            }
+        if "v1/detail" in url:
+            return {"code": 0, "data": {"item": _dynamic_fixtures()[0]}}
+        return {"code": 0, "data": {}}
+
+    client.http.get_json = fake_get_json
+    data = client.get_space_dynamics(546195)
+    assert data["has_more"] is True and len(data["items"]) == 2
+    url = calls[0]["url"]
+    assert "feed/space" in url and "host_mid=546195" in url and "w_rid=" in url
+    assert "dm_img_list=" in url and "features=" in url
+    assert calls[0]["headers"]["Referer"] == "https://space.bilibili.com/546195/dynamic"
+
+    item = client.get_dynamic_detail("https://t.bilibili.com/1280791464231567364")
+    assert item["id_str"] == "1280000000000000001"
+    assert "v1/detail" in calls[1]["url"] and "id=1280791464231567364" in calls[1]["url"]
+    assert calls[1]["headers"]["Referer"] == "https://t.bilibili.com/1280791464231567364"
+
+    # 错误码映射：未登录 / 风控（-352、-799）/ 不存在
+    for code, reason in (
+        (-101, "need_login"),
+        (-352, "rate_limited"),
+        (-799, "rate_limited"),
+        (-404, "not_found"),
+    ):
+        client.http.get_json = lambda url, code=code, **kw: {"code": code, "message": "x"}
+        try:
+            client.get_space_dynamics(1)
+            raise AssertionError(f"code {code} 应抛 BiliError")
+        except bc.BiliError as exc:
+            assert exc.reason == reason, (code, exc.reason)
+
+    # 图片下载：优先 480w 轻量版
+    img_calls = []
+
+    def fake_request(url, timeout=20, headers=None):
+        img_calls.append(url)
+        return b"\x89PNG\r\n\x1a\n" + b"x" * 16
+
+    client.http.request = fake_request
+    raw = client.fetch_image("https://i0.hdslb.com/bfs/note/a.png")
+    assert raw.startswith(b"\x89PNG")
+    assert img_calls == ["https://i0.hdslb.com/bfs/note/a.png@480w_300h_1c.webp"]
+    print("✅ 动态接口：feed/space 签名与 Referer、detail、错误码、图片下载")
+
+
+def test_dynamic_cache() -> None:
+    import time as _time
+
+    import eyes_dynamic as ed
+    from eyes_cache import DynamicCache
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cache = DynamicCache(Path(tmp) / "dynamics", ttl_minutes=15, max_entries=2)
+        page = ed.parse_dynamic_page({"items": _dynamic_fixtures()[:2]}, uid=123)
+        cache.set(123, 1, ed.page_to_payload(page))
+        payload = cache.get(123, 1)
+        assert payload and len(payload["items"]) == 2
+        restored = ed.page_from_payload(payload)
+        assert restored and restored.items[0].dynamic_id == "1280000000000000001"
+        assert cache.images_dir.is_dir()
+
+        # TTL 过期
+        stale = dict(payload)
+        stale["created"] = _time.time() - 16 * 60
+        (cache.directory / "123_p1.json").write_text(
+            json.dumps(stale, ensure_ascii=False), encoding="utf-8"
+        )
+        assert cache.get(123, 1) is None
+
+        # 条目上限淘汰
+        small = DynamicCache(Path(tmp) / "d2", ttl_minutes=15, max_entries=1)
+        small.set(1, 1, {"uid": 1, "items": []})
+        _time.sleep(0.03)
+        small.set(2, 1, {"uid": 2, "items": []})
+        assert small.get(2, 1) is not None and small.get(1, 1) is None
+    print("✅ 动态缓存：读写/TTL/条目淘汰/图片目录")
+
+
+class _DynamicEvent:
+    def __init__(self, text="看动态 测试UP"):
+        self.message_str = text
+        self.unified_msg_origin = "test:GroupMessage:dyn"
+        self.message_obj = SimpleNamespace(message_id="dyn-msg")
+        self.sent = []
+        self.stopped = False
+        self.call_llm = None
+
+    def get_group_id(self):
+        return ""
+
+    def get_sender_id(self):
+        return "u-dyn"
+
+    def should_call_llm(self, value):
+        self.call_llm = value
+
+    def plain_result(self, text):
+        self.sent.append(text)
+        return text
+
+    async def send(self, chain):
+        texts = []
+        for comp in getattr(chain, "chain", None) or []:
+            text = getattr(comp, "text", None)
+            if isinstance(text, str):
+                texts.append(text)
+        self.sent.append("".join(texts))
+
+    def stop_event(self):
+        self.stopped = True
+
+
+def _make_dynamic_plugin(tmp: str, vision=None, max_images: int = 4):
+    import main as plugin_main
+    from eyes_cache import DynamicCache
+
+    plugin = object.__new__(plugin_main.BilibiliEyesPlugin)
+    plugin._config = {**plugin_main.DEFAULT_OPTIONS, "dynamic_max_images": max_images}
+    plugin._quota = {}
+    plugin._pending = {}
+    plugin._active = {}
+    plugin._session_materials = {}
+    plugin._dynamic_cooldown = {}
+    plugin._semaphore = asyncio.Semaphore(1)
+    plugin._sessdata_warned = set()
+    plugin._credentials = SimpleNamespace(get_sessdata=lambda: "")
+    plugin._dynamics = DynamicCache(Path(tmp) / "dynamics", 15, 200)
+    plugin._data_dir = lambda: Path(tmp)
+    plugin.context = SimpleNamespace()
+    plugin._vision = vision or (lambda event: (None, False))
+
+    class FakeClient:
+        def get_space_dynamics(self, uid, offset="", page=1):
+            return {
+                "items": _dynamic_fixtures(),
+                "offset": "off1",
+                "has_more": False,
+                "total": 5,
+            }
+
+        def get_dynamic_detail(self, dynamic_id):
+            return _dynamic_fixtures()[0]
+
+        def fetch_image(self, url, max_bytes=3 * 1024 * 1024):
+            return b"\x89PNG\r\n\x1a\n" + b"x" * 32
+
+    plugin._client = lambda: FakeClient()
+
+    async def _run(func, *args):
+        return func(*args)
+
+    plugin._run = _run
+
+    async def resolve(event, query):
+        return bc.UpInfo(
+            uid=123,
+            name="测试UP",
+            sign="",
+            level=6,
+            fans=100,
+            archives=[],
+        )
+
+    plugin._resolve_up = resolve
+    return plugin
+
+
+def test_dynamic_tool_and_command() -> None:
+    import main as plugin_main
+
+    with tempfile.TemporaryDirectory() as tmp:
+        plugin = _make_dynamic_plugin(tmp)
+        event = _DynamicEvent("看动态 测试UP")
+        result = asyncio.run(plugin.tool_dynamic(event, "测试UP"))
+        text = result.content[0].text
+        assert "<dynamic_digest>" in text and "测试UP" in text
+        assert "视频：BV1AHnB6NEhM 《新视频标题》" in text
+        assert "原动态（原作者 原作者）" in text
+        assert "<data_note>" in text and "bilibili_watch" in text
+        assert plugin._session_materials[event.unified_msg_origin]["kind"] == "dynamic"
+        assert plugin._quota, "调用工具应消耗每日额度"
+        assert not plugin._active, "工具结束后应释放 _active"
+        assert "bilibili_dynamic" in plugin_main.TOOL_NAMES
+
+        # 工具参数：count 截断（count=99 → max_count=10；但只有 5 条）
+        res2 = asyncio.run(plugin.tool_dynamic(_DynamicEvent(), "测试UP", count="99"))
+        assert "<dynamic_digest>" in res2.content[0].text
+
+        # 指令：/看动态 直接同步回复
+        cmd_plugin = _make_dynamic_plugin(tmp)
+        cmd_event = _DynamicEvent("看动态 测试UP")
+        asyncio.run(cmd_plugin.cmd_dynamic(cmd_event))
+        sent = "\n".join(cmd_event.sent)
+        assert cmd_event.stopped is True
+        assert "「测试UP」的动态" in sent and "BV1AHnB6NEhM" in sent, sent
+        assert cmd_plugin._quota
+
+        # 指令：动态链接走详情
+        link_event = _DynamicEvent("看动态 https://t.bilibili.com/1280791464231567364")
+        asyncio.run(cmd_plugin.cmd_dynamic(link_event))
+        sent = "\n".join(link_event.sent)
+        assert "新视频标题" in sent and "「测试UP」的动态" in sent, sent
+
+        # 指令：用法 / 候选名单 / 关闭开关
+        usage_event = _DynamicEvent("看动态")
+        asyncio.run(cmd_plugin.cmd_dynamic(usage_event))
+        assert any("用法" in item for item in usage_event.sent), usage_event.sent
+
+        async def resolve_many(event, query):
+            return "找到了多个可能的 UP 主：\n- A（UID 1）"
+
+        cmd_plugin._resolve_up = resolve_many
+        many_event = _DynamicEvent("看动态 A")
+        asyncio.run(cmd_plugin.cmd_dynamic(many_event))
+        assert any("找到多个可能的 UP 主" in item for item in many_event.sent)
+
+        off_plugin = _make_dynamic_plugin(tmp)
+        off_plugin._config = {**off_plugin._config, "dynamic_enabled": False}
+        off_event = _DynamicEvent("看动态 测试UP")
+        asyncio.run(off_plugin.cmd_dynamic(off_event))
+        assert any("未启用" in item for item in off_event.sent)
+        disabled = asyncio.run(off_plugin.tool_dynamic(_DynamicEvent(), "测试UP"))
+        assert "未启用" in disabled.content[0].text
+    print("✅ 读动态：工具结果/候选/配额/指令同步回复/动态链接/开关")
+
+
+def test_dynamic_image_caption() -> None:
+    import types as _types
+
+    import eyes_dynamic as ed
+
+    # 1) describe_images：并发逐张转述
+    calls = []
+
+    class FakeContext:
+        async def llm_generate(self, **kwargs):
+            calls.append(kwargs)
+            return _types.SimpleNamespace(completion_text="一张游戏截图，画面中有角色。")
+
+    captions = asyncio.run(
+        ed.describe_images(FakeContext(), "vision-x", ["/tmp/a.png", "/tmp/b.png"])
+    )
+    assert captions == ["一张游戏截图，画面中有角色。"] * 2
+    assert len(calls) == 2 and calls[0]["chat_provider_id"] == "vision-x"
+    assert calls[0]["image_urls"] == ["/tmp/a.png"]
+
+    # 2) 图片预算 + 结果写回缓存
+    with tempfile.TemporaryDirectory() as tmp:
+        plugin = _make_dynamic_plugin(tmp, vision=lambda event: ("vision-x", True), max_images=2)
+        page = ed.parse_dynamic_page({"items": _dynamic_fixtures()[:2]}, uid=123)
+        seen = []
+
+        async def fake_describe(context, provider_id, paths, timeout=45):
+            seen.extend(paths)
+            return ["图一描述", "图二描述"][: len(paths)]
+
+        original = ed.describe_images
+        ed.describe_images = fake_describe
+        try:
+            asyncio.run(plugin._caption_dynamic_images(_DynamicEvent(), page, 1))
+        finally:
+            ed.describe_images = original
+        assert len(seen) == 2, seen
+        target = next(item for item in page.items if item.kind == "image")
+        assert target.captions == ["图一描述", "图二描述"], target.captions
+        cached = plugin._dynamic_cache().get(123, 1)
+        assert cached and cached["items"][1]["captions"] == ["图一描述", "图二描述"]
+        # 再次调用不应重复转述
+        asyncio.run(plugin._caption_dynamic_images(_DynamicEvent(), page, 1))
+    print("✅ 读动态：图片转述并发调用 / 预算 / 写回缓存")
+
+
+def test_dynamic_trigger_and_followup() -> None:
+    import main as plugin_main
+
+    plugin = _make_background_plugin()
+    event = _BackgroundEvent(
+        "看看 https://space.bilibili.com/546195 和 https://t.bilibili.com/1280791464231567364"
+    )
+    hint = plugin._trigger_hint_section(event)
+    assert "<bilibili_dynamic_hint>" in hint
+    assert "bilibili_dynamic" in hint and "bilibili_up" in hint
+    assert "space.bilibili.com/546195" in hint
+    assert "1280791464231567364" in hint
+    assert "<bilibili_link_hint>" not in hint
+
+    # 关闭读动态后不再提示空间/动态链接
+    plugin._config = {**plugin_main.DEFAULT_OPTIONS, "dynamic_enabled": False}
+    assert plugin._trigger_hint_section(event) == ""
+
+    # 引用消息里的动态链接也能提示
+    from astrbot.api.message_components import Plain, Reply
+
+    quoted = _BackgroundEvent("这个动态说了啥")
+    quoted.message_obj = SimpleNamespace(
+        message_id="dyn-quoted",
+        message=[
+            Reply(
+                id=7,
+                chain=[Plain(text="https://t.bilibili.com/1280791464231567364")],
+                message_str="https://t.bilibili.com/1280791464231567364",
+                sender_nickname="群友",
+            )
+        ],
+    )
+    plugin._config = {**plugin_main.DEFAULT_OPTIONS}
+    quoted_hint = plugin._trigger_hint_section(quoted)
+    assert "1280791464231567364" in quoted_hint and "来自引用消息" in quoted_hint
+
+    # 追问：动态摘要注入
+    plugin._session_materials = {
+        "test:GroupMessage:background": {
+            "kind": "dynamic",
+            "digest": "UP：测试UP · 视频：BV1AHnB6NEhM",
+            "created": time.time(),
+        }
+    }
+    follow = plugin._followup_section(_BackgroundEvent("刚才那个动态讲了啥"))
+    assert "<dynamic_observation>" in follow and "BV1AHnB6NEhM" in follow
+    print("✅ 读动态：空间/动态链接触发提示 + 追问注入")
+
+
 def test_schema() -> None:
     grouped = json.loads(
         (PLUGIN_DIR / "_conf_schema.json").read_text(encoding="utf-8")
@@ -2659,6 +3206,16 @@ def test_schema() -> None:
         "local_video_enabled",
         "local_video_max_mb",
         "local_video_keep_hours",
+        "dynamic_enabled",
+        "dynamic_default_count",
+        "dynamic_max_count",
+        "dynamic_max_images",
+        "dynamic_image_caption_enabled",
+        "dynamic_cache_ttl_minutes",
+        "dynamic_cache_max_entries",
+        "dynamic_include_stats",
+        "dynamic_include_forward",
+        "dynamic_max_chars",
     }
     assert required <= set(schema), required - set(schema)
     assert schema["frame_count"]["default"] == 12
@@ -2669,6 +3226,17 @@ def test_schema() -> None:
     assert schema["local_video_keep_hours"]["default"] == 24
     assert "waiting" not in grouped
     assert "background" in grouped
+    assert "dynamic" in grouped
+    assert schema["dynamic_enabled"]["default"] is True
+    assert schema["dynamic_default_count"]["default"] == 5
+    assert schema["dynamic_max_count"]["default"] == 10
+    assert schema["dynamic_max_images"]["default"] == 4
+    assert schema["dynamic_image_caption_enabled"]["default"] is True
+    assert schema["dynamic_cache_ttl_minutes"]["default"] == 15
+    assert schema["dynamic_cache_max_entries"]["default"] == 200
+    assert schema["dynamic_include_stats"]["default"] is True
+    assert schema["dynamic_include_forward"]["default"] is True
+    assert schema["dynamic_max_chars"]["default"] == 2000
     assert schema["background_enabled"]["default"] is True
     assert schema["background_max_concurrency"]["default"] == 2
     assert schema["background_busy_policy"]["default"] == "queue"
@@ -2697,7 +3265,7 @@ def test_schema() -> None:
     meta = (PLUGIN_DIR / "metadata.yaml").read_text(encoding="utf-8")
     assert "name: astrbot_plugin_bilibili_eyes" in meta
     assert "display_name: B站之眼" in meta
-    assert "version: 1.2.2" in meta
+    assert "version: 1.3.0" in meta
     # WebUI 标签名由 metadata 的 views 声明决定（AstrBot 4.30+），必须是中文标题
     assert "views:" in meta and "title: B站之眼控制台" in meta
     print("✅ 配置 schema / metadata")
@@ -2766,6 +3334,12 @@ def main() -> int:
     test_expired_cache_selector()
     test_extra_content_injection()
     test_bilibili_up_tool()
+    test_dynamic_parser()
+    test_dynamic_client()
+    test_dynamic_cache()
+    test_dynamic_tool_and_command()
+    test_dynamic_image_caption()
+    test_dynamic_trigger_and_followup()
     test_trigger_hint_and_quoted_links()
     test_local_video_hint_and_prompt()
     test_local_video_ffmpeg_pipeline()

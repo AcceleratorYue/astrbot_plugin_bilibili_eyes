@@ -32,6 +32,10 @@ class BiliError(Exception):
         super().__init__(f"{reason}: {detail}")
 
 
+SPACE_DYNAMIC_FEATURES = (
+    "itemOpusStyle,listOnlyfans,opusBigCover,onlyfansVote,"
+    "forwardListHidden,decorationCard,commentsNewVersion"
+)
 _DURATION_RE = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
 _VIDEO_SIZE_RE = re.compile(r"Video:[^\n]*?(\d{2,5})x(\d{2,5})")
 
@@ -293,7 +297,7 @@ class BiliClient:
         if code != 0:
             if code in (-101, -111):
                 raise BiliError("need_login", f"{what} 需要登录态（code={code}）")
-            if code in (-412, -352):
+            if code in (-412, -352, -799):
                 raise BiliError("rate_limited", f"{what} 触发风控（code={code}）")
             if code == -404:
                 raise BiliError("not_found", f"{what} 不存在（code={code}）")
@@ -1270,6 +1274,88 @@ class BiliClient:
             if len(result) >= limit:
                 break
         return result
+
+    # -- 动态 ---------------------------------------------------------
+
+    def get_space_dynamics(
+        self, uid: int, offset: str = "", page: int = 1
+    ) -> dict:
+        """UP 主空间动态列表（polymer/web-dynamic），返回 data 段。"""
+
+        self.http.ensure_buvid()
+        params = {
+            "host_mid": int(uid),
+            "offset": str(offset or ""),
+            "page": max(1, int(page)),
+            "timezone_offset": -480,
+            "features": SPACE_DYNAMIC_FEATURES,
+            **dm_params(),
+        }
+        url = self.http.wbi_url(
+            self._api("/x/polymer/web-dynamic/v1/feed/space"), params
+        )
+        try:
+            payload = self.http.get_json(
+                url,
+                timeout=min(self.timeout, 12),
+                headers={
+                    "Referer": f"https://space.bilibili.com/{int(uid)}/dynamic",
+                    "Origin": "https://space.bilibili.com",
+                },
+            )
+        except Exception as exc:
+            raise BiliError("network", f"动态列表请求失败：{exc}") from exc
+        self._check(payload, "UP 动态")
+        return payload.get("data") or {}
+
+    def get_dynamic_detail(self, dynamic_id: str) -> dict:
+        """单条动态详情（t.bilibili.com / opus 链接用），返回 item 原始结构。"""
+
+        did = re.sub(r"\D", "", str(dynamic_id or ""))
+        if not did:
+            raise BiliError("not_found", "动态 id 为空")
+        self.http.ensure_buvid()
+        url = self.http.wbi_url(
+            self._api("/x/polymer/web-dynamic/v1/detail"),
+            {"id": did, "timezone_offset": -480},
+        )
+        try:
+            payload = self.http.get_json(
+                url,
+                timeout=min(self.timeout, 12),
+                headers={"Referer": f"https://t.bilibili.com/{did}"},
+            )
+        except Exception as exc:
+            raise BiliError("network", f"动态详情请求失败：{exc}") from exc
+        self._check(payload, "动态详情")
+        item = (payload.get("data") or {}).get("item")
+        if not isinstance(item, dict) or not item:
+            raise BiliError("not_found", "动态不存在或已被删除")
+        return item
+
+    def fetch_image(self, url: str, max_bytes: int = 3 * 1024 * 1024) -> bytes:
+        """下载动态图片；优先取 480w 轻量版，失败回退原图。"""
+
+        raw_url = str(url or "").strip()
+        if not raw_url:
+            raise BiliError("network", "图片地址为空")
+        base = raw_url.split("@")[0].split("?")[0]
+        candidates = [f"{base}@480w_300h_1c.webp", base]
+        last_error = ""
+        for candidate in candidates:
+            try:
+                raw = self.http.request(
+                    candidate,
+                    timeout=min(self.timeout, 12),
+                    headers={"Referer": "https://www.bilibili.com/"},
+                )
+            except Exception as exc:
+                last_error = f"{type(exc).__name__}: {exc}"
+                continue
+            if raw and len(raw) <= max_bytes:
+                return raw
+            last_error = f"图片过大或为空（{len(raw) if raw else 0} bytes）"
+        raise BiliError("network", f"图片下载失败：{last_error}")
 
     def check_login(self) -> LoginStatus:
         """用 nav 接口检查 SESSDATA 是否有效。"""
