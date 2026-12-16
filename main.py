@@ -31,6 +31,24 @@ from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.message_components import Image, Plain, Reply
 from astrbot.api.star import Context, Star
+
+try:
+    from .service_compat import provide_services
+    from .service_protocol import BilibiliVideoService
+except ImportError:  # pragma: no cover
+    from service_compat import provide_services  # type: ignore[no-redef]
+    from service_protocol import BilibiliVideoService  # type: ignore[no-redef]
+
+
+class _BilibiliVideoServiceImpl:
+    def __init__(self, plugin: "BilibiliEyesPlugin") -> None:
+        self._plugin = plugin
+
+    async def get_last_video(self, umo: str) -> dict[str, Any] | None:
+        return self._plugin.get_last_video(str(umo or ""))
+
+    async def has_recent_video(self, umo: str) -> bool:
+        return self._plugin.get_last_video(str(umo or "")) is not None
 from astrbot.core.message.message_event_result import MessageChain
 
 try:
@@ -717,9 +735,10 @@ class BilibiliEyesPlugin(Star):
         self.plugin_web_api = PluginWebApi(self)
         self._sessdata_warned: set[str] = set()
         self._account_cache: tuple[float, dict] | None = None
-        logger.info(f"{LOG} 插件 v1.3.0 已加载")
+        logger.info(f"{LOG} 插件 v1.3.1 已加载")
 
     async def initialize(self) -> None:
+        provide_services(self.context, (BilibiliVideoService, _BilibiliVideoServiceImpl(self)))
         self._migrate_grouped_config()
         self._init_cache()
         self._dynamic_cache()

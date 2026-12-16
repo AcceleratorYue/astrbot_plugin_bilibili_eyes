@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.3.1 (2026-12-17)
+
+- 适配 AstrBot 4.30.5 官方插件间服务（`context.service`）：发布 `bilibili-video` 服务（`get_last_video` / `has_recent_video`）与 `contract/bilibili-video/__init__.pyi` 存根，供 `astrbot_plugin_bilibili_hand` 等下游插件通过标准服务契约调用；
+- `_conf_schema.json` 为 `vision.vision_provider_id` 和 `audio.audio_transcription_provider_id` 增加 `select_provider` / `select_provider_stt` 模型选择器。
+
 ## 1.3.0 (2026-12-14)
 
 1.3.0：新增「读动态」——主模型可用 `bilibili_dynamic` 工具或 `/看动态` 指令读取 B 站 UP 主空间动态（图文/视频/转发/专栏），也支持单条动态链接；图片默认交视觉模型转述前 4 张；带缓存、风控冷却与空间/动态链接触发提示。

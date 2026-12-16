@@ -148,7 +148,8 @@
         "description": "视觉 provider",
         "type": "string",
         "hint": "留空 = 跟随主模型；主模型无视觉能力时不截帧。可填其他支持图片的 provider id",
-        "default": ""
+        "default": "",
+        "_special": "select_provider"
       },
       "video_mode": {
         "description": "视频读取模式",
@@ -428,9 +429,10 @@
       },
       "audio_transcription_provider_id": {
         "description": "ASR Provider ID",
-        "type": "text",
+        "type": "string",
         "hint": "留空使用当前会话的 STT Provider；也可指定 AstrBot 中某个语音转文字 Provider 的 ID",
-        "default": ""
+        "default": "",
+        "_special": "select_provider_stt"
       },
       "audio_transcription_max_seconds": {
         "description": "ASR 最多转录秒数",
@@ -497,14 +499,20 @@
         "description": "内嵌 OCR 模式",
         "type": "string",
         "hint": "auto=按优先级自动；always=有官方字幕也尝试 OCR（仍不覆盖官方）",
-        "options": ["auto", "always"],
+        "options": [
+          "auto",
+          "always"
+        ],
         "default": "auto"
       },
       "ocr_subtitle_priority": {
         "description": "OCR 与 B站 AI 字幕优先级",
         "type": "string",
         "hint": "after_ai=官方AI优先；before_ai=内嵌OCR优先；ASR永远最后",
-        "options": ["after_ai", "before_ai"],
+        "options": [
+          "after_ai",
+          "before_ai"
+        ],
         "default": "after_ai"
       },
       "ocr_subtitle_fps": {
@@ -523,14 +531,21 @@
         "description": "内嵌字幕区域",
         "type": "string",
         "hint": "默认auto（当前按底部）；可指定bottom/top",
-        "options": ["auto", "bottom", "top"],
+        "options": [
+          "auto",
+          "bottom",
+          "top"
+        ],
         "default": "auto"
       },
       "ocr_engine": {
         "description": "OCR 引擎",
         "type": "string",
         "hint": "auto/rapidocr；需要安装 rapidocr_onnxruntime",
-        "options": ["auto", "rapidocr"],
+        "options": [
+          "auto",
+          "rapidocr"
+        ],
         "default": "auto"
       },
       "ocr_subtitle_max_seconds": {
@@ -579,7 +594,12 @@
         "description": "OCR GPU 加速",
         "type": "string",
         "hint": "auto=优先 CUDA，其次 Windows DirectML，最后 CPU；AMD/Intel 核显用 dml（需 onnxruntime-directml）",
-        "options": ["auto", "cpu", "gpu", "dml"],
+        "options": [
+          "auto",
+          "cpu",
+          "gpu",
+          "dml"
+        ],
         "default": "auto"
       },
       "ocr_subtitle_time_budget": {
@@ -842,7 +862,10 @@
         "description": "并发满时策略",
         "type": "string",
         "hint": "queue=排队等待（默认）；reject=直接拒收并让主模型告诉用户稍后再试",
-        "options": ["queue", "reject"],
+        "options": [
+          "queue",
+          "reject"
+        ],
         "default": "queue"
       },
       "background_queue_limit": {
