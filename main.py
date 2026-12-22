@@ -16,6 +16,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from typing import Any
 from pathlib import Path
 
 PLUGIN_DIR = Path(__file__).resolve().parent
@@ -24,7 +25,7 @@ if str(PLUGIN_DIR) not in sys.path:
 
 # AstrBot 热重载通常只重新 import main，子模块会留在 sys.modules 里，
 # 导致代码更新后仍跑到旧的 eyes_client/eyes_subagent。这里先清掉再导入。
-for _module_name in ("eyes_wbi", "eyes_dynamic", "eyes_client", "eyes_subagent", "eyes_cache", "eyes_card", "eyes_audio", "eyes_clean", "eyes_enhanced", "eyes_extreme", "eyes_transcript", "eyes_auth", "eyes_background", "eyes_tasks", "plugin_api", "plugin_api.api", "plugin_api.settings_spec"):
+for _module_name in ("eyes_log", "eyes_wbi", "eyes_dynamic", "eyes_client", "eyes_subagent", "eyes_cache", "eyes_card", "eyes_audio", "eyes_clean", "eyes_enhanced", "eyes_extreme", "eyes_transcript", "eyes_auth", "eyes_background", "eyes_tasks", "plugin_api", "plugin_api.api", "plugin_api.settings_spec"):
     sys.modules.pop(_module_name, None)
 
 from astrbot.api import logger
@@ -246,6 +247,11 @@ DEFAULT_OPTIONS: dict = {
     "dynamic_include_stats": True,
     "dynamic_include_forward": True,
     "dynamic_max_chars": 2000,
+    "dynamic_include_comments": True,
+    "dynamic_comment_limit": 3,
+    "dynamic_comment_max_items": 3,
+    "dynamic_ocr_enabled": True,
+    "dynamic_ocr_max_images": 4,
     "_grouped_config_migrated": False,
 }
 
@@ -381,6 +387,11 @@ CONFIG_GROUP_KEYS: dict[str, tuple[str, ...]] = {
         "dynamic_include_stats",
         "dynamic_include_forward",
         "dynamic_max_chars",
+        "dynamic_include_comments",
+        "dynamic_comment_limit",
+        "dynamic_comment_max_items",
+        "dynamic_ocr_enabled",
+        "dynamic_ocr_max_images",
     ),
     "video_files": (
         "local_video_enabled",
@@ -735,7 +746,7 @@ class BilibiliEyesPlugin(Star):
         self.plugin_web_api = PluginWebApi(self)
         self._sessdata_warned: set[str] = set()
         self._account_cache: tuple[float, dict] | None = None
-        logger.info(f"{LOG} 插件 v1.3.1 已加载")
+        logger.info(f"{LOG} 插件 v1.3.2 已加载")
 
     async def initialize(self) -> None:
         provide_services(self.context, (BilibiliVideoService, _BilibiliVideoServiceImpl(self)))
@@ -761,12 +772,12 @@ class BilibiliEyesPlugin(Star):
 
     # -- 配置 ---------------------------------------------------------
 
-    async def _run(self, func, *args):
+    async def _run(self, func, *args, **kwargs):
         """在插件独立线程池里跑阻塞调用，避免和别的插件抢默认线程池。"""
 
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(
-            self._executor, functools.partial(func, *args)
+            self._executor, functools.partial(func, *args, **kwargs)
         )
 
     def _opt(self, key: str, default=None):
@@ -1788,7 +1799,17 @@ class BilibiliEyesPlugin(Star):
             return
         text = str(getattr(event, "message_str", "") or "")
         parts = text.split(maxsplit=1)
-        query = parts[1].strip() if len(parts) > 1 else ""
+        raw_arg = parts[1].strip() if len(parts) > 1 else ""
+        kind_filter = "all"
+        query = raw_arg
+        if raw_arg:
+            tokens = raw_arg.split()
+            if len(tokens) >= 2 and tokens[-1].lower() in ed.KIND_ALIASES:
+                kind_filter = ed.normalize_kind_filter(tokens[-1])
+                query = " ".join(tokens[:-1]).strip()
+            elif len(tokens) >= 2 and tokens[0].lower() in ed.KIND_ALIASES:
+                kind_filter = ed.normalize_kind_filter(tokens[0])
+                query = " ".join(tokens[1:]).strip()
         if not query:
             space = bc.extract_space_refs(text)
             dyn = ed.extract_dynamic_ids(text)
@@ -1798,7 +1819,8 @@ class BilibiliEyesPlugin(Star):
                 query = f"https://t.bilibili.com/{dyn[0]}"
         if not query:
             await self._reply_now(
-                event, "用法：/看动态 <UP 名称 / UID / 空间链接 / 动态链接>"
+                event,
+                "用法：/看动态 <UP 名称 / UID / 空间链接 / 动态链接> [类型: 视频/图文/文字/转发/专栏/直播]",
             )
             return
         if not self._quota_ok(event):
@@ -1812,6 +1834,7 @@ class BilibiliEyesPlugin(Star):
                 self._int_opt("dynamic_default_count", 5),
                 1,
                 "auto",
+                kind_filter=kind_filter,
             )
         except Exception as exc:
             logger.warning(f"{LOG} /看动态 失败：{exc}")
@@ -2334,9 +2357,13 @@ class BilibiliEyesPlugin(Star):
         count: str = "5",
         page: str = "1",
         images: str = "auto",
+        kind: str = "all",
+        comments: str = "auto",
     ):
         """查看 B站 UP 主最近的动态（图文/视频/转发/专栏），或读取单条动态链接。
 
+        支持按类型筛选（video/image/text/forward/article/live 或中文）、附带动态置顶/热评，
+        以及图片视觉转述 + RapidOCR 文字提取。
         当用户想看某位 UP 主最近发了什么动态、空间动态、动态图文，或发来
         t.bilibili.com / bilibili.com/opus 动态链接时调用。
         只想看主页资料/近期投稿视频用 bilibili_up；想看视频内容用 bilibili_watch，
@@ -2346,7 +2373,9 @@ class BilibiliEyesPlugin(Star):
             query(string): UP 主名称、UID、B站空间链接，或动态链接（t.bilibili.com / opus）
             count(string): 读取条数 1-10，默认 5
             page(string): 第几页（1-5），默认 1；仅 UP 列表模式有效
-            images(string): 图片转述：auto 按配置（默认）/ off 不转述 / on 尽量转述
+            images(string): 图片处理：auto 按配置（默认）/ off 跳过视觉转述 / on 强制尝试
+            kind(string): 类型筛选：all 全部（默认）/ video 视频 / image 图文 / text 文字 / forward 转发 / article 专栏 / live 直播
+            comments(string): 是否附带热评：auto 按配置（默认）/ on 拉取 / off 不拉取
         """
 
         if not self._bool_opt("enabled"):
@@ -2383,9 +2412,19 @@ class BilibiliEyesPlugin(Star):
             images_mode = str(images or "auto").strip().lower()
             if images_mode not in ("auto", "off", "on"):
                 images_mode = "auto"
+            kind_value = ed.normalize_kind_filter(kind)
+            comments_mode = str(comments or "auto").strip().lower()
+            if comments_mode not in ("auto", "on", "off"):
+                comments_mode = "auto"
             async with self._semaphore:
                 result = await self._fetch_dynamic_material(
-                    event, text, count_value, page_value, images_mode
+                    event,
+                    text,
+                    count_value,
+                    page_value,
+                    images_mode,
+                    kind_filter=kind_value,
+                    comments_mode=comments_mode,
                 )
             if not result.get("ok"):
                 if result.get("error") == "candidates":
@@ -4397,43 +4436,130 @@ class BilibiliEyesPlugin(Star):
                 return page
         return last_page or ed.DynamicPage(uid=int(uid))
 
-    async def _caption_dynamic_images(
-        self, event, page: ed.DynamicPage, page_no: int = 0
+    async def _enrich_dynamic_comments(
+        self,
+        page: ed.DynamicPage,
+        target_items: list[ed.DynamicItem],
+        *,
+        page_no: int = 0,
+        comments_mode: str = "auto",
     ) -> None:
-        """给本页前 N 张图片做视觉转述；结果写回 item.captions 并随页缓存保存。"""
+        """为目标动态补拉置顶/热评并写回缓存。"""
 
-        if not self._bool_opt("dynamic_image_caption_enabled"):
+        if comments_mode == "off":
             return
-        budget = max(0, self._int_opt("dynamic_max_images", 4))
-        if budget <= 0:
+        if comments_mode == "auto" and not self._bool_opt("dynamic_include_comments"):
             return
-        provider_id, visual = self._vision(event)
-        if not provider_id or not visual:
+        limit = max(1, min(10, self._int_opt("dynamic_comment_limit", 3)))
+        max_items = max(1, min(10, self._int_opt("dynamic_comment_max_items", 3)))
+        filter_ads = self._bool_opt("comment_filter_ads")
+        include_pinned = self._bool_opt("include_pinned_comment")
+        client = self._client()
+        changed = False
+        for item in target_items[:max_items]:
+            if item.top_comments or item.comment_type <= 0 or not item.comment_id:
+                continue
+            # 列表里已知评论数为 0 时跳过请求，降低风控暴露
+            if item.comment == 0 and page_no > 0:
+                continue
+            try:
+                rows = await self._run(
+                    client.get_dynamic_comments,
+                    int(item.comment_type),
+                    str(item.comment_id),
+                    limit=limit,
+                    reply_limit=1,
+                    filter_ads=filter_ads,
+                    include_pinned=include_pinned,
+                    up_uid=int(item.author_uid or page.uid or 0),
+                )
+            except Exception as exc:
+                logger.info(f"{LOG} 动态评论获取失败 id={item.dynamic_id}: {exc}")
+                continue
+            if rows:
+                item.top_comments = [
+                    {
+                        "uname": c.uname,
+                        "content": c.content,
+                        "like": c.like,
+                        "pinned": bool(c.pinned),
+                        "role": c.role,
+                    }
+                    for c in rows[:limit]
+                ]
+                changed = True
+        if changed and page_no > 0 and page.uid:
+            self._dynamic_cache().set(page.uid, page_no, ed.page_to_payload(page))
+
+    async def _caption_dynamic_images(
+        self,
+        event,
+        page: ed.DynamicPage,
+        page_no: int = 0,
+        *,
+        target_items: list[ed.DynamicItem] | None = None,
+        images_mode: str = "auto",
+    ) -> None:
+        """给前 N 张图片做视觉转述与/或 RapidOCR 文字提取，结果写回 item 并缓存。"""
+
+        want_caption = (
+            images_mode == "on"
+            or (images_mode == "auto" and self._bool_opt("dynamic_image_caption_enabled"))
+        )
+        caption_budget = max(0, self._int_opt("dynamic_max_images", 4)) if want_caption else 0
+        want_ocr = self._bool_opt("dynamic_ocr_enabled")
+        ocr_budget = max(0, self._int_opt("dynamic_ocr_max_images", 4)) if want_ocr else 0
+        provider_id, visual = self._vision(event) if caption_budget > 0 else (None, False)
+        if not (provider_id and visual):
+            caption_budget = 0
+        max_budget = max(caption_budget, ocr_budget)
+        if max_budget <= 0:
             return
+
         cache = self._dynamic_cache()
         client = self._client()
+        items = list(target_items) if target_items is not None else list(page.items)
 
-        pending: list[tuple[ed.DynamicItem, list[tuple[int, ed.DynamicImage]]]] = []
-        remaining = budget
-        for item in page.items:
-            if item.captions:
+        pending: list[tuple[ed.DynamicItem, int, ed.DynamicImage, bool, bool]] = []
+        cap_left = caption_budget
+        ocr_left = ocr_budget
+        for item in items:
+            if not item.images:
                 continue
-            todo: list[tuple[int, ed.DynamicImage]] = []
+            need_cap_item = cap_left > 0 and not item.captions
+            need_ocr_item = ocr_left > 0 and not item.ocr_texts
+            if not need_cap_item and not need_ocr_item:
+                continue
             for index, image in enumerate(item.images):
-                if remaining <= 0:
+                do_cap = need_cap_item and cap_left > 0
+                do_ocr = need_ocr_item and ocr_left > 0
+                if not do_cap and not do_ocr:
                     break
-                todo.append((index, image))
-                remaining -= 1
-            if todo:
-                pending.append((item, todo))
-            if remaining <= 0:
+                pending.append((item, index, image, do_cap, do_ocr))
+                if do_cap:
+                    cap_left -= 1
+                if do_ocr:
+                    ocr_left -= 1
+            if cap_left <= 0 and ocr_left <= 0:
                 break
         if not pending:
             return
 
+        # OCR 需要更高分辨率才能看清小字，有 OCR 任务时取 @1080w
+        img_suffix = "@1080w.webp" if ocr_budget > 0 else "@480w_300h_1c.webp"
+
         async def prepare(item: ed.DynamicItem, index: int, image: ed.DynamicImage) -> str:
             try:
-                raw = await self._run(client.fetch_image, image.url)
+                raw = await self._run(
+                    client.fetch_image, image.url, 3 * 1024 * 1024, suffix=img_suffix
+                )
+            except TypeError:
+                # 兼容旧版 FakeClient.fetch_image(url) 桩签名
+                try:
+                    raw = await self._run(client.fetch_image, image.url)
+                except Exception as exc:
+                    logger.info(f"{LOG} 动态图片下载失败：{type(exc).__name__}: {exc}")
+                    return ""
             except Exception as exc:
                 logger.info(f"{LOG} 动态图片下载失败：{type(exc).__name__}: {exc}")
                 return ""
@@ -4452,29 +4578,53 @@ class BilibiliEyesPlugin(Star):
                 return ""
             return str(path)
 
-        owners: list[ed.DynamicItem] = []
-        jobs = []
-        for item, todo in pending:
-            for index, image in todo:
-                owners.append(item)
-                jobs.append(prepare(item, index, image))
-        paths = await asyncio.gather(*jobs)
-        usable: list[str] = []
-        usable_owners: list[ed.DynamicItem] = []
-        for owner, path in zip(owners, paths):
-            if path:
-                usable.append(path)
-                usable_owners.append(owner)
-        if not usable:
-            return
-        captions = await ed.describe_images(
-            self.context, str(provider_id), usable, timeout=45
+        paths = await asyncio.gather(
+            *(prepare(item, index, image) for item, index, image, _c, _o in pending)
         )
-        for owner, caption in zip(usable_owners, captions):
-            text = str(caption or "").strip()
-            if text and text not in owner.captions:
-                owner.captions.append(text)
-        if page_no > 0 and page.uid:
+        changed = False
+        cap_paths: list[str] = []
+        cap_owners: list[ed.DynamicItem] = []
+        ocr_paths: list[str] = []
+        ocr_owners: list[ed.DynamicItem] = []
+        for (item, _idx, _img, do_cap, do_ocr), path in zip(pending, paths):
+            if not path:
+                continue
+            if do_cap:
+                cap_paths.append(path)
+                cap_owners.append(item)
+            if do_ocr:
+                ocr_paths.append(path)
+                ocr_owners.append(item)
+
+        if cap_paths and provider_id and visual:
+            captions = await ed.describe_images(
+                self.context, str(provider_id), cap_paths, timeout=45
+            )
+            for owner, caption in zip(cap_owners, captions):
+                text = str(caption or "").strip()
+                if text and text not in owner.captions:
+                    owner.captions.append(text)
+                    changed = True
+
+        if ocr_paths:
+            try:
+                ocr_results = await self._run(
+                    ed.ocr_images,
+                    ocr_paths,
+                    engine_name=str(self._opt("ocr_engine") or "auto"),
+                    use_gpu=str(self._opt("ocr_subtitle_use_gpu") or "auto"),
+                    min_confidence=float(self._opt("ocr_subtitle_min_confidence", 0.6) or 0.6),
+                )
+            except Exception as exc:
+                logger.info(f"{LOG} 动态图片 OCR 失败：{exc}")
+                ocr_results = []
+            for owner, text in zip(ocr_owners, ocr_results):
+                cleaned = str(text or "").strip()
+                if cleaned and cleaned not in owner.ocr_texts:
+                    owner.ocr_texts.append(cleaned)
+                    changed = True
+
+        if changed and page_no > 0 and page.uid:
             cache.set(page.uid, page_no, ed.page_to_payload(page))
 
     async def _fetch_dynamic_material(
@@ -4484,6 +4634,8 @@ class BilibiliEyesPlugin(Star):
         count: int = 5,
         page_no: int = 1,
         images_mode: str = "auto",
+        kind_filter: str = "all",
+        comments_mode: str = "auto",
     ) -> dict:
         """读取动态并整理成 digest；返回 {ok, error, message, kind, uid, name, digest, page}。"""
 
@@ -4498,6 +4650,10 @@ class BilibiliEyesPlugin(Star):
         count = max(1, min(max_count, int(count or self._int_opt("dynamic_default_count", 5))))
         include_stats = self._bool_opt("dynamic_include_stats")
         include_forward = self._bool_opt("dynamic_include_forward")
+        include_comments = comments_mode != "off" and (
+            comments_mode == "on" or self._bool_opt("dynamic_include_comments")
+        )
+        normalized_kind = ed.normalize_kind_filter(kind_filter)
         max_chars = max(200, self._int_opt("dynamic_max_chars", 2000))
 
         dynamic_id = ed.extract_dynamic_id(text)
@@ -4521,17 +4677,26 @@ class BilibiliEyesPlugin(Star):
             page = ed.DynamicPage(
                 uid=item.author_uid, items=[item], has_more=False, total=1
             )
-            if images_mode != "off":
+            try:
+                await self._caption_dynamic_images(
+                    event, page, 0, target_items=[item], images_mode=images_mode
+                )
+            except Exception as exc:
+                logger.warning(f"{LOG} 动态图片转述/OCR 异常：{exc}")
+            if include_comments:
                 try:
-                    await self._caption_dynamic_images(event, page, 0)
+                    await self._enrich_dynamic_comments(
+                        page, [item], page_no=0, comments_mode=comments_mode
+                    )
                 except Exception as exc:
-                    logger.warning(f"{LOG} 动态图片转述异常：{exc}")
+                    logger.warning(f"{LOG} 动态评论获取异常：{exc}")
             digest = ed.format_digest(
                 page,
                 name=item.author or "该 UP",
                 count=1,
                 include_stats=include_stats,
                 include_forward=include_forward,
+                include_comments=include_comments,
                 max_chars=max_chars,
             )
             return {
@@ -4560,19 +4725,36 @@ class BilibiliEyesPlugin(Star):
                 "error": exc.reason,
                 "message": self._dynamic_error_text(exc),
             }
-        if page.items and images_mode != "off":
+        filtered_items = ed.filter_items_by_kind(page.items, normalized_kind)[:count]
+        if filtered_items:
             try:
                 await self._caption_dynamic_images(
-                    event, page, int(page_no or 1)
+                    event,
+                    page,
+                    int(page_no or 1),
+                    target_items=filtered_items,
+                    images_mode=images_mode,
                 )
             except Exception as exc:
-                logger.warning(f"{LOG} 动态图片转述异常：{exc}")
+                logger.warning(f"{LOG} 动态图片转述/OCR 异常：{exc}")
+            if include_comments:
+                try:
+                    await self._enrich_dynamic_comments(
+                        page,
+                        filtered_items,
+                        page_no=int(page_no or 1),
+                        comments_mode=comments_mode,
+                    )
+                except Exception as exc:
+                    logger.warning(f"{LOG} 动态评论获取异常：{exc}")
         digest = ed.format_digest(
             page,
             name=info.name,
             count=count,
+            kind_filter=normalized_kind,
             include_stats=include_stats,
             include_forward=include_forward,
+            include_comments=include_comments,
             max_chars=max_chars,
         )
         return {

@@ -19,7 +19,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Iterable
 
-from astrbot.api import logger
+from eyes_log import logger
 
 LOG = "[B站之眼·任务]"
 

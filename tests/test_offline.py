@@ -2945,7 +2945,7 @@ def _make_dynamic_plugin(tmp: str, vision=None, max_images: int = 4):
     from eyes_cache import DynamicCache
 
     plugin = object.__new__(plugin_main.BilibiliEyesPlugin)
-    plugin._config = {**plugin_main.DEFAULT_OPTIONS, "dynamic_max_images": max_images}
+    plugin._config = {**plugin_main.DEFAULT_OPTIONS, "dynamic_max_images": max_images, "dynamic_ocr_enabled": False}
     plugin._quota = {}
     plugin._pending = {}
     plugin._active = {}
@@ -2971,13 +2971,24 @@ def _make_dynamic_plugin(tmp: str, vision=None, max_images: int = 4):
         def get_dynamic_detail(self, dynamic_id):
             return _dynamic_fixtures()[0]
 
-        def fetch_image(self, url, max_bytes=3 * 1024 * 1024):
+        def fetch_image(self, url, max_bytes=3 * 1024 * 1024, suffix="@480w_300h_1c.webp"):
             return b"\x89PNG\r\n\x1a\n" + b"x" * 32
+
+        def get_dynamic_comments(self, comment_type, comment_id, **kwargs):
+            return [
+                bc.CommentItem(
+                    uname="热评网友",
+                    content="太强了这条动态",
+                    like=42,
+                    pinned=True,
+                    role="audience",
+                )
+            ]
 
     plugin._client = lambda: FakeClient()
 
-    async def _run(func, *args):
-        return func(*args)
+    async def _run(func, *args, **kwargs):
+        return func(*args, **kwargs)
 
     plugin._run = _run
 
@@ -3150,6 +3161,174 @@ def test_dynamic_trigger_and_followup() -> None:
     print("✅ 读动态：空间/动态链接触发提示 + 追问注入")
 
 
+def test_dynamic_phase2_features() -> None:
+    """动态评论 / 动态图片 OCR / 类型筛选 + 通用日志兼容层。"""
+
+    import io as _io
+    import types as _types
+
+    from PIL import Image as _Image
+
+    import eyes_dynamic as ed
+    import eyes_log as elog
+    import eyes_ocr as eo
+
+    # 0) eyes_log 可用（无需硬耦合 AstrBot logger）
+    assert hasattr(elog.logger, "info") and hasattr(elog.logger, "warning")
+
+    # 1) 类型筛选规范化与过滤
+    assert ed.normalize_kind_filter("图文") == "image"
+    assert ed.normalize_kind_filter("VIDEO") == "video"
+    assert ed.normalize_kind_filter("转发") == "forward"
+    assert ed.normalize_kind_filter("专栏") == "article"
+    assert ed.normalize_kind_filter("unknown") == "all"
+
+    fixtures = _dynamic_fixtures()
+    # 给第一条加评论元信息，便于测试评论抓取
+    fixtures[0]["basic"]["comment_type"] = 1
+    fixtures[0]["basic"]["comment_id_str"] = "117808453130288"
+    fixtures[0]["modules"]["module_stat"]["comment"] = {"count": 4}
+    page = ed.parse_dynamic_page({"items": fixtures, "has_more": False}, uid=123)
+    assert page.items[0].comment_type == 1 and page.items[0].comment_id == "117808453130288"
+    only_img = ed.filter_items_by_kind(page.items, "图文")
+    assert len(only_img) == 2 and all(item.kind == "image" for item in only_img)
+    only_vid = ed.filter_items_by_kind(page.items, "video")
+    assert len(only_vid) == 1 and only_vid[0].video.bvid == "BV1AHnB6NEhM"
+
+    # 2) digest 展示筛选标签、OCR 文字与置顶/热评
+    only_img[0].ocr_texts = ["公告：明天停服维护"]
+    only_vid[0].top_comments = [
+        {"uname": "课代表", "content": "省流：好看", "like": 88, "pinned": True, "role": "audience"}
+    ]
+    digest_img = ed.format_digest(page, name="测试UP", count=5, kind_filter="图文", max_chars=5000)
+    assert "筛选：图文动态" in digest_img and "图片文字（OCR）：图1：公告：明天停服维护" in digest_img
+    assert "BV1AHnB6NEhM" not in digest_img
+    digest_vid = ed.format_digest(page, name="测试UP", count=5, kind_filter="video", max_chars=5000)
+    assert "热评：[置顶]课代表: 省流：好看（88赞）" in digest_vid
+    digest_empty = ed.format_digest(page, name="测试UP", count=5, kind_filter="live", max_chars=5000)
+    assert "没有「直播动态」" in digest_empty
+
+    # 3) 缓存序列化保留 comment_type / comment_id / ocr_texts / top_comments
+    restored = ed.page_from_payload(ed.page_to_payload(page))
+    assert restored is not None
+    assert restored.items[0].comment_type == 1
+    assert restored.items[0].top_comments[0]["uname"] == "课代表"
+    assert restored.items[1].ocr_texts == ["公告：明天停服维护"]
+
+    # 4) client.get_dynamic_comments 正确传递 type 与 oid 并过滤广告
+    client = bc.BiliClient(interval=0)
+    seen_urls = []
+
+    def fake_get_json(url, timeout=20, headers=None, retries=2):
+        seen_urls.append(url)
+        return {
+            "code": 0,
+            "data": {
+                "top_replies": [
+                    {
+                        "member": {"uname": "UP本人", "mid": 123},
+                        "content": {"message": "欢迎大家来看！"},
+                        "like": 100,
+                        "replies": [],
+                    }
+                ],
+                "replies": [
+                    {
+                        "member": {"uname": "普通观众", "mid": 456},
+                        "content": {"message": "这条分析讲得很透彻"},
+                        "like": 25,
+                        "replies": [{"content": {"message": "赞同"}}],
+                    },
+                    {
+                        "member": {"uname": "推广号", "mid": 789},
+                        "content": {"message": "加我私信免费领教程"},
+                        "like": 999,
+                        "replies": [],
+                    },
+                ],
+            },
+        }
+
+    client.http.get_json = fake_get_json
+    comments = client.get_dynamic_comments(11, "418863626", limit=3, up_uid=123, filter_ads=True)
+    assert "type=11&oid=418863626" in seen_urls[0]
+    assert len(comments) == 2  # 广告被过滤
+    assert comments[0].pinned is True and comments[0].role == "up"
+    assert comments[1].content == "这条分析讲得很透彻" and comments[1].replies == ["赞同"]
+
+    # 5) fetch_image 支持自定义 suffix（OCR @1080w.webp）
+    img_urls = []
+    client.http.request = lambda url, timeout=20, headers=None: (img_urls.append(url), b"\x89PNG\r\n\x1a\n" + b"0" * 16)[1]
+    client.fetch_image("https://i0.hdslb.com/bfs/note/x.png", suffix="@1080w.webp")
+    assert img_urls == ["https://i0.hdslb.com/bfs/note/x.png@1080w.webp"]
+
+    # 6) eyes_ocr.extract_image_text 与 ed.ocr_images（假引擎）
+    class FakeOcrEngine:
+        def recognize(self, image):
+            return [("第一行公告", 0.95, 10.0), ("低置信噪声", 0.2, 20.0), ("第二行时间", 0.9, 30.0)]
+
+    buf = _io.BytesIO()
+    _Image.new("RGB", (2400, 1200), (255, 255, 255)).save(buf, format="PNG")
+    text, conf = eo.extract_image_text(
+        buf.getvalue(), min_confidence=0.6, max_side=1600, engine=FakeOcrEngine()
+    )
+    assert text == "第一行公告 / 第二行时间" and conf > 0.9
+
+    orig_make = eo._make_engine
+    eo._make_engine = lambda name, use_gpu="auto": FakeOcrEngine()
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            img_file = Path(tmp) / "p.png"
+            img_file.write_bytes(buf.getvalue())
+            assert ed.ocr_images([str(img_file)]) == ["第一行公告 / 第二行时间"]
+    finally:
+        eo._make_engine = orig_make
+
+    # 7) 工具与指令端到端：kind 筛选 + 评论 + OCR 写回缓存
+    with tempfile.TemporaryDirectory() as tmp:
+        plugin = _make_dynamic_plugin(tmp)
+        plugin._config = {
+            **plugin._config,
+            "dynamic_ocr_enabled": True,
+            "dynamic_include_comments": True,
+            "dynamic_image_caption_enabled": False,
+        }
+        orig_ocr = ed.ocr_images
+        ed.ocr_images = lambda paths, **kw: ["截图文字内容" for _ in paths]
+        try:
+            res = asyncio.run(
+                plugin.tool_dynamic(_DynamicEvent(), "测试UP", kind="图文", comments="on")
+            )
+            txt = res.content[0].text
+            assert "筛选：图文动态" in txt and "截图文字内容" in txt
+            assert "BV1AHnB6NEhM" not in txt
+
+            # 指令支持尾部类型词
+            cmd_ev = _DynamicEvent("看动态 测试UP 视频")
+            asyncio.run(plugin.cmd_dynamic(cmd_ev))
+            sent = "\n".join(cmd_ev.sent)
+            assert "筛选：视频动态" in sent and "BV1AHnB6NEhM" in sent
+            assert "今天发点图" not in sent
+
+            # 验证缓存已保存 OCR 文本
+            cached = plugin._dynamic_cache().get(123, 1)
+            assert cached and any(item.get("ocr_texts") for item in cached["items"])
+
+            # 评论端到端：给缓存中第一条补上 comment_type/id 后再拉
+            cached["items"][0]["comment_type"] = 1
+            cached["items"][0]["comment_id"] = "117808453130288"
+            cached["items"][0]["comment"] = 4
+            plugin._dynamic_cache().set(123, 1, cached)
+            res_c = asyncio.run(
+                plugin.tool_dynamic(_DynamicEvent(), "测试UP", kind="video", comments="on")
+            )
+            assert "热评：[置顶]热评网友: 太强了这条动态（42赞）" in res_c.content[0].text
+        finally:
+            ed.ocr_images = orig_ocr
+
+    print("✅ 读动态 Phase 2：动态评论 / 动态图片 OCR / 类型筛选 / 日志兼容层")
+
+
 def test_schema() -> None:
     grouped = json.loads(
         (PLUGIN_DIR / "_conf_schema.json").read_text(encoding="utf-8")
@@ -3216,6 +3395,11 @@ def test_schema() -> None:
         "dynamic_include_stats",
         "dynamic_include_forward",
         "dynamic_max_chars",
+        "dynamic_include_comments",
+        "dynamic_comment_limit",
+        "dynamic_comment_max_items",
+        "dynamic_ocr_enabled",
+        "dynamic_ocr_max_images",
     }
     assert required <= set(schema), required - set(schema)
     assert schema["frame_count"]["default"] == 12
@@ -3237,6 +3421,11 @@ def test_schema() -> None:
     assert schema["dynamic_include_stats"]["default"] is True
     assert schema["dynamic_include_forward"]["default"] is True
     assert schema["dynamic_max_chars"]["default"] == 2000
+    assert schema["dynamic_include_comments"]["default"] is True
+    assert schema["dynamic_comment_limit"]["default"] == 3
+    assert schema["dynamic_comment_max_items"]["default"] == 3
+    assert schema["dynamic_ocr_enabled"]["default"] is True
+    assert schema["dynamic_ocr_max_images"]["default"] == 4
     assert schema["background_enabled"]["default"] is True
     assert schema["background_max_concurrency"]["default"] == 2
     assert schema["background_busy_policy"]["default"] == "queue"
@@ -3265,7 +3454,7 @@ def test_schema() -> None:
     meta = (PLUGIN_DIR / "metadata.yaml").read_text(encoding="utf-8")
     assert "name: astrbot_plugin_bilibili_eyes" in meta
     assert "display_name: B站之眼" in meta
-    assert "version: 1.3.1" in meta
+    assert "version: 1.3.2" in meta
     # WebUI 标签名由 metadata 的 views 声明决定（AstrBot 4.30+），必须是中文标题
     assert "views:" in meta and "title: B站之眼控制台" in meta
     print("✅ 配置 schema / metadata")
@@ -3340,6 +3529,7 @@ def main() -> int:
     test_dynamic_tool_and_command()
     test_dynamic_image_caption()
     test_dynamic_trigger_and_followup()
+    test_dynamic_phase2_features()
     test_trigger_hint_and_quoted_links()
     test_local_video_hint_and_prompt()
     test_local_video_ffmpeg_pipeline()

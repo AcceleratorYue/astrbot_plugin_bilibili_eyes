@@ -15,7 +15,7 @@ import urllib.parse
 import urllib.request
 import zlib
 
-from astrbot.api import logger
+from eyes_log import logger
 
 MIXIN_KEY_ENC_TAB = [
     46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5, 49,

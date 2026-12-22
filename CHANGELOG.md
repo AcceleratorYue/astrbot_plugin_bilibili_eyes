@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.3.2 (2026-12-22)
+
+1.3.2：补齐读动态 Phase 2 三项能力——动态置顶/热评、静态图片 RapidOCR 文字提取、动态类型筛选——并新增 `eyes_log.py` 通用日志兼容层，让全部核心采集/解析模块脱离 AstrBot 宿主也可独立导入复用（为 CLI / MCP / DSH 等宿主移植打基础）。
+
+### 新增
+
+- **动态评论**：`eyes_client.BiliClient.get_dynamic_comments` 按每条动态的 `basic.comment_type` / `basic.comment_id_str`（AV=1 / DRAW=11 / ARTICLE=12 / FORWARD&WORD=17）复用 `/x/v2/reply` 拉取置顶与热评，过滤广告与低质评论；`bilibili_dynamic` 新增 `comments` 参数（`auto` / `on` / `off`）；摘要显示「热评：[置顶]/[UP] 昵称: 内容（N赞）」，并随页缓存保存。列表已知评论数为 0 时跳过请求以降低风控。
+- **动态图片 OCR**：`eyes_ocr.extract_image_text` 与 `eyes_dynamic.ocr_images` 复用 RapidOCR 引擎与置信度阈值识别静态配图/截图文字；启用 OCR 时 `fetch_image` 自动取 `@1080w.webp` 高清版本（失败回退原图），批处理复用单个引擎实例；结果写入 `ocr_texts` 并随页缓存保存。
+- **动态类型筛选**：`eyes_dynamic.normalize_kind_filter` / `filter_items_by_kind` 支持 `all / video / image / text / forward / article / live` 及中文别名；`bilibili_dynamic` 新增 `kind` 参数，`/看动态` 支持尾部或首部附带类型词（如 `/看动态 老番茄 图文`）。
+- **配置项**（`dynamic` 组扩至 15 项）：新增 `dynamic_include_comments`（默认开）、`dynamic_comment_limit`（默认 3）、`dynamic_comment_max_items`（默认 3）、`dynamic_ocr_enabled`（默认开）、`dynamic_ocr_max_images`（默认 4）。
+- **通用兼容性**：新增 `eyes_log.py`，`eyes_wbi / eyes_auth / eyes_tasks / eyes_background / eyes_dynamic` 改为优先使用 `astrbot.api.logger`、缺省回退标准库 `logging`；核心模块（`eyes_log / eyes_wbi / eyes_client / eyes_dynamic / eyes_auth / eyes_tasks / eyes_cache / eyes_clean`）在无 AstrBot 环境下已实测可直接导入。顺带修复 `main.py` 里 v1.3.1 引入的 `typing.Any` 未导入问题（ruff F821）。
+
+### 测试
+
+- 新增 `test_dynamic_phase2_features`：覆盖类型筛选、动态评论（含广告过滤与置顶/UP 标注）、`fetch_image(suffix=...)`、`extract_image_text` / `ocr_images`、工具与指令端到端及缓存持久化、`eyes_log` 独立导入；
+- 实测（只读公开数据）：UID 2 图文动态返回 `comment_type=11` 热评 2 条、OCR 置信度 0.98 识别完整海报文字，筛选与摘要格式正常；无 AstrBot 环境独立导入验证通过。
+
 ## 1.3.1 (2026-12-17)
 
 - 适配 AstrBot 4.30.5 官方插件间服务（`context.service`）：发布 `bilibili-video` 服务（`get_last_video` / `has_recent_video`）与 `contract/bilibili-video/__init__.pyi` 存根，供 `astrbot_plugin_bilibili_hand` 等下游插件通过标准服务契约调用；

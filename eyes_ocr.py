@@ -751,3 +751,57 @@ def extract_embedded_subtitles(
             # 新路径异常时保留旧路径兜底，不能因为实验性优化让整个观看失败。
             pass
     return _extract_sampled(client, stream_url, duration, config, engine=engine)
+
+
+def extract_image_text(
+    image_path: str | bytes,
+    *,
+    engine_name: str = "auto",
+    use_gpu: Any = "auto",
+    min_confidence: float = 0.6,
+    max_chars: int = 400,
+    max_side: int = 1600,
+    engine: Any | None = None,
+) -> tuple[str, float]:
+    """识别单张静态图片（如动态配图/截图）中的文字，返回 ``(text, avg_confidence)``。
+
+    复用视频内嵌字幕 OCR 相同的 RapidOCR 引擎与置信度阈值；可选传入已创建的
+    ``engine`` 以便批处理多图时复用模型实例。
+    """
+
+    if engine is None:
+        engine = _make_engine(engine_name, use_gpu=use_gpu)
+    if isinstance(image_path, (bytes, bytearray)):
+        image = Image.open(io.BytesIO(image_path))
+    else:
+        image = Image.open(image_path)
+    if image.mode not in ("RGB", "L"):
+        image = image.convert("RGB")
+    elif image.mode == "L":
+        image = image.convert("RGB")
+    width, height = image.size
+    if max_side > 0 and max(width, height) > max_side:
+        scale = max_side / float(max(width, height))
+        image = image.resize(
+            (max(1, int(round(width * scale))), max(1, int(round(height * scale)))),
+            Image.LANCZOS,
+        )
+    lines = [
+        (text, confidence, y)
+        for text, confidence, y in engine.recognize(image)
+        if confidence >= min_confidence
+        and not (len(text) < 2 and confidence < 0.85)
+    ]
+    if not lines:
+        return "", 0.0
+    # 合并为紧凑段落，保留行序并去重相邻完全相同行
+    cleaned: list[str] = []
+    for text, _conf, _y in lines:
+        stripped = str(text or "").strip()
+        if stripped and (not cleaned or cleaned[-1] != stripped):
+            cleaned.append(stripped)
+    merged = " / ".join(cleaned)
+    if max_chars > 0 and len(merged) > max_chars:
+        merged = merged[:max_chars].rstrip() + "…"
+    avg_conf = sum(item[1] for item in lines) / len(lines)
+    return merged, avg_conf

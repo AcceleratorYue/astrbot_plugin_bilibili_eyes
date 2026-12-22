@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
-from astrbot.api import logger
+from eyes_log import logger
 
 try:  # AstrBot >= 4.29 的编程式唤醒 API
     from astrbot.core.platform.agent_wakeup_event import AgentWakeupEvent

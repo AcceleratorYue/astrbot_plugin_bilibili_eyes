@@ -716,6 +716,36 @@
         "type": "int",
         "hint": "默认 2000；超出后截断并标注，避免占满上下文",
         "default": 2000
+      },
+      "dynamic_include_comments": {
+        "description": "附带动态评论",
+        "type": "bool",
+        "hint": "默认开启；为可见动态拉取置顶/热评（依赖登录态与 comment_type）",
+        "default": true
+      },
+      "dynamic_comment_limit": {
+        "description": "每条动态评论上限",
+        "type": "int",
+        "hint": "默认 3 条（范围 1-10）；只在 dynamic_include_comments 开启时生效",
+        "default": 3
+      },
+      "dynamic_comment_max_items": {
+        "description": "单次最多拉取评论的动态数",
+        "type": "int",
+        "hint": "默认 3 条（靠前的动态），避免一次查多条触发风控",
+        "default": 3
+      },
+      "dynamic_ocr_enabled": {
+        "description": "动态图片 OCR",
+        "type": "bool",
+        "hint": "默认开启；复用 RapidOCR 识别配图/截图里的文字（如公告、聊天截图、梗图文字）",
+        "default": true
+      },
+      "dynamic_ocr_max_images": {
+        "description": "单次最多 OCR 图片数",
+        "type": "int",
+        "hint": "默认 4；按动态顺序取前 N 张做 OCR，0 = 关闭",
+        "default": 4
       }
     }
   },

@@ -579,9 +579,11 @@ class BiliClient:
         filter_ads: bool = True,
         include_pinned: bool = True,
         up_uid: int = 0,
+        *,
+        comment_type: int = 1,
     ) -> list[CommentItem]:
         url = self._api(
-            f"/x/v2/reply?type=1&oid={aid}&pn=1&ps={max(1, min(limit, 20))}&sort=2"
+            f"/x/v2/reply?type={int(comment_type)}&oid={aid}&pn=1&ps={max(1, min(limit, 20))}&sort=2"
         )
         data = self._check(self.http.get_json(url, timeout=self.timeout), "评论")
         result: list[CommentItem] = []
@@ -1333,14 +1335,97 @@ class BiliClient:
             raise BiliError("not_found", "动态不存在或已被删除")
         return item
 
-    def fetch_image(self, url: str, max_bytes: int = 3 * 1024 * 1024) -> bytes:
-        """下载动态图片；优先取 480w 轻量版，失败回退原图。"""
+    def get_dynamic_comments(
+        self,
+        comment_type: int,
+        comment_id: str | int,
+        *,
+        limit: int = 3,
+        reply_limit: int = 2,
+        filter_ads: bool = True,
+        include_pinned: bool = True,
+        up_uid: int = 0,
+    ) -> list[CommentItem]:
+        """读取单条动态的置顶/热评（复用 /x/v2/reply）。
+
+        不同动态类型必须使用接口 ``basic.comment_type`` / ``basic.comment_id_str``：
+        AV=1, DRAW=11, ARTICLE=12, FORWARD/WORD=17。
+        """
+
+        ctype = int(comment_type or 0)
+        oid = re.sub(r"\D", "", str(comment_id or ""))
+        if ctype <= 0 or not oid:
+            return []
+        url = self._api(
+            f"/x/v2/reply?type={ctype}&oid={oid}&pn=1&ps={max(1, min(int(limit or 3), 20))}&sort=2"
+        )
+        try:
+            payload = self.http.get_json(
+                url,
+                timeout=min(self.timeout, 12),
+                headers={"Referer": "https://t.bilibili.com/"},
+            )
+        except Exception as exc:
+            raise BiliError("network", f"动态评论请求失败：{exc}") from exc
+        data = self._check(payload, "动态评论")
+        result: list[CommentItem] = []
+        seen: set[str] = set()
+
+        def add(item: dict, pinned: bool = False) -> None:
+            content = str((item.get("content") or {}).get("message") or "").strip()
+            if not content or content in seen:
+                return
+            if filter_ads and _looks_like_ad(content):
+                return
+            if not pinned and is_low_value_comment(content):
+                return
+            mid = int((item.get("member") or {}).get("mid") or 0)
+            role = "up" if up_uid and mid == int(up_uid) else "audience"
+            sub = []
+            for child in (item.get("replies") or [])[: max(0, int(reply_limit))]:
+                child_content = str(
+                    (child.get("content") or {}).get("message") or ""
+                ).strip()
+                if child_content:
+                    sub.append(child_content[:160])
+            seen.add(content)
+            result.append(
+                CommentItem(
+                    uname=str((item.get("member") or {}).get("uname") or ""),
+                    content=content[:300],
+                    like=int(item.get("like") or 0),
+                    replies=sub,
+                    pinned=pinned,
+                    role=role,
+                    time_marks=extract_time_marks(content),
+                )
+            )
+
+        if include_pinned:
+            for item in data.get("top_replies") or []:
+                add(item, pinned=True)
+                if len(result) >= limit:
+                    break
+        for item in data.get("replies") or []:
+            add(item)
+            if len(result) >= limit:
+                break
+        return result
+
+    def fetch_image(
+        self,
+        url: str,
+        max_bytes: int = 3 * 1024 * 1024,
+        *,
+        suffix: str = "@480w_300h_1c.webp",
+    ) -> bytes:
+        """下载动态图片；优先取轻量缩放版，失败回退原图。"""
 
         raw_url = str(url or "").strip()
         if not raw_url:
             raise BiliError("network", "图片地址为空")
         base = raw_url.split("@")[0].split("?")[0]
-        candidates = [f"{base}@480w_300h_1c.webp", base]
+        candidates = [f"{base}{suffix}", base] if suffix else [base]
         last_error = ""
         for candidate in candidates:
             try:

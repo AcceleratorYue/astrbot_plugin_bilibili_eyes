@@ -130,6 +130,14 @@ B 站内容「感知器官」插件：**子代理（眼睛）在隔离上下文�
 - 触发提示：消息/引用里的 `space.bilibili.com`、`t.bilibili.com`、`bilibili.com/opus`、`bilibili.com/dynamic` → `<bilibili_dynamic_hint>`（空间提示 `bilibili_dynamic` + `bilibili_up`；动态提示 `bilibili_dynamic`）；只提示不强制，`dynamic_enabled=false` 时关闭；
 - 新配置组 `dynamic` 10 项（见 5.8）。
 
+**读动态 Phase 2 与可移植日志层（v1.3.2）**：
+
+- 动态评论：`BiliClient.get_dynamic_comments(comment_type, comment_id, ...)` 读取置顶/热评（使用 `basic.comment_type`/`basic.comment_id_str`），过滤广告与低质评论；`bilibili_dynamic` 支持 `comments=auto/on/off`；
+- 动态图片 OCR：`eyes_ocr.extract_image_text` + `eyes_dynamic.ocr_images` 复用 RapidOCR 识别静态图文字；启用 OCR 时 `fetch_image` 取 `@1080w.webp`；
+- 类型筛选：`normalize_kind_filter` / `filter_items_by_kind` 支持 `all/video/image/text/forward/article/live` 及中文别名，工具参数 `kind` 与 `/看动态 <目标> [类型]` 均支持；
+- 通用日志兼容：新增 `eyes_log.py`，核心采集/解析模块无 `astrbot` 依赖即可独立导入；
+- `dynamic` 配置组新增 5 项：`dynamic_include_comments`、`dynamic_comment_limit`、`dynamic_comment_max_items`、`dynamic_ocr_enabled`、`dynamic_ocr_max_images`（共 15 项）。
+
 ## 3. 功能清单
 
 | 编号 | 功能 |

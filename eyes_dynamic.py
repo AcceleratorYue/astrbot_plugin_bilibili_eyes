@@ -17,7 +17,7 @@ import time
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-from astrbot.api import logger
+from eyes_log import logger
 
 LOG = "[B站之眼·动态]"
 
@@ -46,6 +46,59 @@ KIND_LABELS = {
     "live": "直播动态",
     "other": "动态",
 }
+
+KIND_ALIASES = {
+    "": "all",
+    "all": "all",
+    "any": "all",
+    "全部": "all",
+    "所有": "all",
+    "video": "video",
+    "av": "video",
+    "视频": "video",
+    "投稿": "video",
+    "image": "image",
+    "draw": "image",
+    "pic": "image",
+    "photo": "image",
+    "图文": "image",
+    "图片": "image",
+    "图": "image",
+    "text": "text",
+    "word": "text",
+    "文字": "text",
+    "纯文字": "text",
+    "forward": "forward",
+    "repost": "forward",
+    "转发": "forward",
+    "article": "article",
+    "opus": "article",
+    "专栏": "article",
+    "文章": "article",
+    "live": "live",
+    "直播": "live",
+}
+
+
+def normalize_kind_filter(value: Any) -> str:
+    """把工具/指令传入的类型筛选词规整成 all/video/image/text/forward/article/live。"""
+
+    token = str(value or "").strip().lower()
+    if not token:
+        return "all"
+    if token in KIND_ALIASES:
+        return KIND_ALIASES[token]
+    # 支持中文/英文逗号分隔的模糊单值时先只取第一个有效项
+    return KIND_ALIASES.get(token.split(",", 1)[0].strip(), "all")
+
+
+def filter_items_by_kind(items: list["DynamicItem"], kind: str) -> list["DynamicItem"]:
+    """按动态类型筛选；all 返回原列表。"""
+
+    target = normalize_kind_filter(kind)
+    if target == "all":
+        return list(items or [])
+    return [item for item in (items or []) if item.kind == target]
 
 CAPTION_SYSTEM_PROMPT = (
     "你是一个客观的图片转述助手。只描述画面里真实可见的内容，不要脑补、不要评价。"
@@ -90,7 +143,11 @@ class DynamicItem:
     comment: int = 0
     forward_count: int = 0
     jump_url: str = ""
+    comment_type: int = 0
+    comment_id: str = ""
     captions: list[str] = field(default_factory=list)
+    ocr_texts: list[str] = field(default_factory=list)
+    top_comments: list[dict] = field(default_factory=list)
 
 
 @dataclass
@@ -315,6 +372,8 @@ def parse_dynamic_item(raw: Any, depth: int = 0) -> DynamicItem | None:
         comment=comment,
         forward_count=forward_count,
         jump_url=jump_url,
+        comment_type=_to_int(basic.get("comment_type")),
+        comment_id=_text(basic.get("comment_id_str") or basic.get("rid_str")),
     )
 
 
@@ -390,7 +449,15 @@ def item_from_dict(payload: Any) -> DynamicItem | None:
             comment=_to_int(payload.get("comment")),
             forward_count=_to_int(payload.get("forward_count")),
             jump_url=_text(payload.get("jump_url")),
+            comment_type=_to_int(payload.get("comment_type")),
+            comment_id=_text(payload.get("comment_id")),
             captions=[str(part) for part in (payload.get("captions") or []) if part],
+            ocr_texts=[str(part) for part in (payload.get("ocr_texts") or []) if part],
+            top_comments=[
+                dict(entry)
+                for entry in (payload.get("top_comments") or [])
+                if isinstance(entry, dict) and entry.get("content")
+            ],
         )
     except Exception:
         return None
@@ -445,7 +512,12 @@ def _clip(value: str, limit: int) -> str:
     return text
 
 
-def _format_media(item: DynamicItem, include_stats: bool, include_forward: bool) -> list[str]:
+def _format_media(
+    item: DynamicItem,
+    include_stats: bool,
+    include_forward: bool,
+    include_comments: bool = True,
+) -> list[str]:
     lines: list[str] = []
     if item.video is not None and item.video.bvid:
         video = item.video
@@ -473,6 +545,14 @@ def _format_media(item: DynamicItem, include_stats: bool, include_forward: bool)
                 lines.append(f"图片：{len(item.images)} 张（本次未转述）")
         else:
             lines.append(f"图片：{len(item.images)} 张（本次未转述）")
+        if item.ocr_texts:
+            ocr_bits = [
+                f"图{index}：{_clip(text, 180)}"
+                for index, text in enumerate(item.ocr_texts, 1)
+                if str(text).strip()
+            ]
+            if ocr_bits:
+                lines.append("图片文字（OCR）：" + "；".join(ocr_bits))
     if include_forward and item.forward is not None:
         origin = item.forward
         origin_author = origin.author or "原作者"
@@ -493,6 +573,19 @@ def _format_media(item: DynamicItem, include_stats: bool, include_forward: bool)
             stats.append(f"转发 {item.forward_count}")
         if stats:
             lines.append("互动：" + " / ".join(stats))
+    if include_comments and item.top_comments:
+        parts = []
+        for entry in item.top_comments[:3]:
+            uname = _clip(str(entry.get("uname") or "网友"), 20)
+            content = _clip(str(entry.get("content") or "").replace(chr(10), " "), 120)
+            if not content:
+                continue
+            tag = "[置顶]" if entry.get("pinned") else ("[UP]" if entry.get("role") == "up" else "")
+            like = _to_int(entry.get("like"))
+            like_str = f"（{like}赞）" if like > 0 else ""
+            parts.append(f"{tag}{uname}: {content}{like_str}")
+        if parts:
+            lines.append("热评：" + " | ".join(parts))
     return lines
 
 
@@ -501,31 +594,45 @@ def format_digest(
     *,
     name: str = "",
     count: int = 5,
+    kind_filter: str = "all",
     include_stats: bool = True,
     include_forward: bool = True,
+    include_comments: bool = True,
     max_chars: int = 2000,
     now: float | None = None,
 ) -> str:
     """把一页动态排成模型/指令可直接读的紧凑文本。"""
 
-    items = list(page.items or [])[: max(1, int(count))]
+    normalized_kind = normalize_kind_filter(kind_filter)
+    filtered = filter_items_by_kind(list(page.items or []), normalized_kind)
+    items = filtered[: max(1, int(count))]
     uid = int(page.uid or 0)
     who = name or (f"UID {uid}" if uid else "该 UP")
     header_bits = [f"UP：{who}"]
     if uid and name:
         header_bits.append(f"UID {uid}")
+    if normalized_kind != "all":
+        header_bits.append(f"筛选：{KIND_LABELS.get(normalized_kind, normalized_kind)}")
     header_bits.append(f"最近 {len(items)} 条动态")
     header_bits.append(
         "拉取时间 " + time.strftime("%Y-%m-%d %H:%M", time.localtime(now if now is not None else time.time()))
     )
     lines: list[str] = [" · ".join(header_bits)]
     if not items:
-        lines.append("（没有读到任何公开动态）")
+        if normalized_kind != "all":
+            lines.append(f"（当前页没有「{KIND_LABELS.get(normalized_kind, normalized_kind)}」）")
+        else:
+            lines.append("（没有读到任何公开动态）")
         return "\n".join(lines)
     for index, item in enumerate(items, 1):
         label = KIND_LABELS.get(item.kind, "动态")
         lines.append(f"[{index}] {_clock(item.pub_ts)} · {label}")
-        for line in _format_media(item, include_stats, include_forward):
+        for line in _format_media(
+            item,
+            include_stats,
+            include_forward,
+            include_comments=include_comments,
+        ):
             lines.append("    " + line)
     text = "\n".join(lines)
     if max_chars > 0 and len(text) > max_chars:
@@ -571,3 +678,41 @@ async def describe_images(
 
     results = await asyncio.gather(*(one(path) for path in image_paths))
     return [str(item or "") for item in results]
+
+
+
+def ocr_images(
+    image_paths: list[str],
+    *,
+    engine_name: str = "auto",
+    use_gpu: Any = "auto",
+    min_confidence: float = 0.6,
+    max_chars: int = 320,
+) -> list[str]:
+    """批量 OCR 静态图片（复用 eyes_ocr.extract_image_text 与单一模型实例）。"""
+
+    if not image_paths:
+        return []
+    try:
+        import eyes_ocr as ocr
+
+        engine = ocr._make_engine(engine_name, use_gpu=use_gpu)
+    except Exception as exc:
+        logger.info(f"{LOG} 动态图片 OCR 不可用：{type(exc).__name__}: {exc}")
+        return ["" for _ in image_paths]
+    outputs: list[str] = []
+    for path in image_paths:
+        try:
+            text, _conf = ocr.extract_image_text(
+                path,
+                engine_name=engine_name,
+                use_gpu=use_gpu,
+                min_confidence=min_confidence,
+                max_chars=max_chars,
+                engine=engine,
+            )
+            outputs.append(str(text or "").strip())
+        except Exception as exc:
+            logger.info(f"{LOG} 动态图片 OCR 单张失败：{type(exc).__name__}: {exc}")
+            outputs.append("")
+    return outputs
